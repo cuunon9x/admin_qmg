@@ -5,6 +5,7 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import pg from 'pg'
+import crypto from 'crypto'
 import { v2 as cloudinary } from 'cloudinary'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
@@ -87,6 +88,14 @@ async function initDb() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS orders (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      email_status TEXT NOT NULL DEFAULT 'created',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
 }
 
 const app = express()
@@ -107,12 +116,68 @@ const apiLimiter = rateLimit({
 })
 
 function requireAdminApiKey(req, res, next) {
-  // Public endpoint for site contact forms (no admin key)
-  if (req.originalUrl && req.originalUrl.startsWith('/api/send-email')) return next()
+  // Public endpoints (no admin key)
+  if (req.originalUrl && (req.originalUrl.startsWith('/api/send-email') || req.originalUrl.startsWith('/api/checkout'))) return next()
   if (!ADMIN_API_KEY) return next()
   const incomingKey = req.headers['x-admin-api-key']
   if (incomingKey !== ADMIN_API_KEY) return res.status(401).json({ error: 'Unauthorized' })
   next()
+}
+
+function getVariantStock(v) {
+  const n = Number(v?.stock)
+  if (!Number.isFinite(n)) return null
+  return Math.max(0, Math.floor(n))
+}
+
+function normalizeVariants(product) {
+  if (!product || typeof product !== 'object') return product
+  if (!Array.isArray(product.variants)) return product
+  return {
+    ...product,
+    variants: product.variants
+      .map((v) => {
+        const id = String(v?.id || '').trim()
+        const label = String(v?.label || '').trim()
+        if (!id || !label) return null
+        const priceNum = Number(v?.priceNum) || 0
+        const stock = getVariantStock(v)
+        return {
+          ...v,
+          id,
+          label,
+          priceNum,
+          price: typeof v?.price === 'string' ? v.price : (priceNum > 0 ? `${Math.round(priceNum).toLocaleString('vi-VN')} ₫` : null),
+          stock,
+        }
+      })
+      .filter(Boolean),
+  }
+}
+
+async function getProductBySlugForUpdate(client, slug) {
+  const { rows } = await client.query(
+    `SELECT id, data FROM products WHERE data->>'slug' = $1 FOR UPDATE`,
+    [slug],
+  )
+  if (!rows.length) return null
+  return { id: rows[0].id, data: rows[0].data }
+}
+
+function applyStockDecrement(productData, line) {
+  const next = normalizeVariants(productData)
+  const variants = Array.isArray(next?.variants) ? next.variants : []
+  if (!line?.variantId) return { ok: true, product: next } // no variant chosen → don't manage stock
+  const idx = variants.findIndex((v) => v?.id === line.variantId)
+  if (idx === -1) return { ok: false, code: 'VARIANT_NOT_FOUND', message: 'Variant not found' }
+  const stock = getVariantStock(variants[idx])
+  if (stock === null) return { ok: true, product: next } // stock not managed
+  const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
+  if (stock < qty) return { ok: false, code: 'OUT_OF_STOCK', message: 'Out of stock', stock }
+  const updatedVariant = { ...variants[idx], stock: stock - qty }
+  const updatedVariants = variants.slice()
+  updatedVariants[idx] = updatedVariant
+  return { ok: true, product: { ...next, variants: updatedVariants } }
 }
 
 // ── Image upload ──────────────────────────────────────────────
@@ -219,6 +284,102 @@ app.post('/api/send-email', async (req, res, next) => {
     res.json({ ok: true, id: result?.id || null })
   } catch (err) {
     next(err)
+  }
+})
+
+// ── Public checkout: verify stock + decrement in DB + email ──
+app.post('/api/checkout', async (req, res, next) => {
+  const { form, items } = req.body || {}
+  if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: 'Expected items array' })
+
+  const safeItems = items
+    .map((i) => ({
+      slug: String(i?.slug || '').trim(),
+      variantId: String(i?.variantId || '').trim(),
+      qty: Math.max(1, Math.floor(Number(i?.qty) || 1)),
+    }))
+    .filter((i) => i.slug)
+
+  if (!safeItems.length) return res.status(400).json({ error: 'No valid items' })
+
+  const orderId = crypto.randomUUID()
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+
+    // Lock & update each product row (by slug)
+    const updatedProducts = new Map()
+    for (const line of safeItems) {
+      const key = line.slug
+      let row = updatedProducts.get(key)
+      if (!row) {
+        row = await getProductBySlugForUpdate(client, line.slug)
+        if (!row) {
+          await client.query('ROLLBACK')
+          return res.status(400).json({ error: `Không tìm thấy sản phẩm: ${line.slug}` })
+        }
+      }
+
+      const applied = applyStockDecrement(row.data, line)
+      if (!applied.ok) {
+        await client.query('ROLLBACK')
+        return res.status(409).json({
+          error: applied.code || 'OUT_OF_STOCK',
+          message: 'Sản phẩm/biến thể không đủ tồn kho',
+          slug: line.slug,
+          variantId: line.variantId,
+          stock: applied.stock ?? null,
+        })
+      }
+
+      row = { ...row, data: applied.product }
+      updatedProducts.set(key, row)
+    }
+
+    // Persist updated products
+    for (const row of updatedProducts.values()) {
+      await client.query(
+        `UPDATE products SET data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
+        [row.id, JSON.stringify(row.data)],
+      )
+    }
+
+    // Create order record
+    const orderData = {
+      id: orderId,
+      form: form || {},
+      items: safeItems,
+    }
+    await client.query(
+      `INSERT INTO orders (id, data, email_status, created_at) VALUES ($1, $2::jsonb, 'created', NOW())`,
+      [orderId, JSON.stringify(orderData)],
+    )
+
+    await client.query('COMMIT')
+
+    // Send email after commit, then update status
+    try {
+      const subject = `Đơn hàng mới – ${String(form?.name || '').trim()} (${String(form?.phone || '').trim()})`
+      await sendResendEmail({
+        subject,
+        fields: {
+          ...(form || {}),
+          order_id: orderId,
+          order_items: safeItems.map((l) => `${l.slug}${l.variantId ? ` (${l.variantId})` : ''} x${l.qty}`).join('\n'),
+        },
+      })
+      await pool.query(`UPDATE orders SET email_status = 'emailed' WHERE id = $1`, [orderId])
+    } catch (err) {
+      await pool.query(`UPDATE orders SET email_status = 'email_failed' WHERE id = $1`, [orderId])
+      return res.status(502).json({ error: 'EMAIL_FAILED', message: 'Đã giữ tồn kho nhưng gửi email thất bại', orderId })
+    }
+
+    res.json({ ok: true, orderId })
+  } catch (err) {
+    try { await client.query('ROLLBACK') } catch {}
+    next(err)
+  } finally {
+    client.release()
   }
 })
 
