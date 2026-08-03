@@ -89,6 +89,13 @@ async function initDb() {
     );
   `)
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS subcategories (
+      slug TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS orders (
       id TEXT PRIMARY KEY,
       data JSONB NOT NULL,
@@ -493,7 +500,7 @@ app.post('/api/upload-video', uploadRateLimit, uploadVideo.single('video'), asyn
 // GET all categories
 app.get('/api/categories', async (_req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT data FROM categories ORDER BY slug ASC')
+    const { rows } = await pool.query('SELECT data FROM categories ORDER BY (data->>\'order\')::int ASC, slug ASC')
     res.json(rows.map(r => r.data))
   } catch (err) {
     next(err)
@@ -525,6 +532,82 @@ app.put('/api/categories', async (req, res, next) => {
     next(err)
   } finally {
     client.release()
+  }
+})
+
+// GET all subcategories (optionally filter by parentSlug)
+app.get('/api/subcategories', async (req, res, next) => {
+  try {
+    const parentSlug = String(req.query.parentSlug || '').trim()
+    let query = `SELECT data FROM subcategories`
+    const params = []
+    if (parentSlug) {
+      query += ` WHERE data->>'parentSlug' = $1`
+      params.push(parentSlug)
+    }
+    query += ` ORDER BY (data->>'order')::int ASC, slug ASC`
+    const { rows } = await pool.query(query, params)
+    res.json(rows.map(r => r.data))
+  } catch (err) {
+    next(err)
+  }
+})
+
+// PUT overwrite all subcategories
+app.put('/api/subcategories', async (req, res, next) => {
+  if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('DELETE FROM subcategories')
+
+    for (const item of req.body) {
+      const slug = String(item?.slug || '').trim()
+      if (!slug) continue
+      await client.query(
+        `INSERT INTO subcategories (slug, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
+        [slug, JSON.stringify(item)],
+      )
+    }
+
+    await client.query('COMMIT')
+    res.json({ ok: true, count: req.body.length })
+  } catch (err) {
+    await client.query('ROLLBACK')
+    next(err)
+  } finally {
+    client.release()
+  }
+})
+
+// POST single subcategory upsert
+app.post('/api/subcategories', async (req, res, next) => {
+  const slug = String(req.body?.slug || '').trim()
+  if (!slug) return res.status(400).json({ error: 'slug required' })
+
+  try {
+    await pool.query(
+      `INSERT INTO subcategories (slug, data, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (slug) DO UPDATE SET data = $2::jsonb, updated_at = NOW()`,
+      [slug, JSON.stringify(req.body)],
+    )
+    res.json({ ok: true, slug })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// DELETE single subcategory
+app.delete('/api/subcategories/:slug', async (req, res, next) => {
+  const slug = String(req.params.slug || '').trim()
+  if (!slug) return res.status(400).json({ error: 'slug required' })
+  try {
+    await pool.query('DELETE FROM subcategories WHERE slug = $1', [slug])
+    res.json({ ok: true, slug })
+  } catch (err) {
+    next(err)
   }
 })
 
