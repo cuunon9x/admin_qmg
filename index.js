@@ -103,6 +103,7 @@ async function initDb() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `)
+  await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'`)
 }
 
 const app = express()
@@ -182,6 +183,21 @@ function applyStockDecrement(productData, line) {
   const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
   if (stock < qty) return { ok: false, code: 'OUT_OF_STOCK', message: 'Out of stock', stock }
   const updatedVariant = { ...variants[idx], stock: stock - qty }
+  const updatedVariants = variants.slice()
+  updatedVariants[idx] = updatedVariant
+  return { ok: true, product: { ...next, variants: updatedVariants } }
+}
+
+function applyStockRestore(productData, line) {
+  const next = normalizeVariants(productData)
+  const variants = Array.isArray(next?.variants) ? next.variants : []
+  if (!line?.variantId) return { ok: true, product: next }
+  const idx = variants.findIndex((v) => v?.id === line.variantId)
+  if (idx === -1) return { ok: true, product: next }
+  const stock = getVariantStock(variants[idx])
+  if (stock === null) return { ok: true, product: next }
+  const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
+  const updatedVariant = { ...variants[idx], stock: stock + qty }
   const updatedVariants = variants.slice()
   updatedVariants[idx] = updatedVariant
   return { ok: true, product: { ...next, variants: updatedVariants } }
@@ -351,11 +367,23 @@ app.post('/api/checkout', async (req, res, next) => {
       )
     }
 
+    // Snapshot name / variant label / unit price at order time (from the loaded product rows)
+    const snapshotItems = safeItems.map((line) => {
+      const row = updatedProducts.get(line.slug)
+      const product = row?.data || {}
+      const variant = Array.isArray(product.variants) ? product.variants.find((v) => v?.id === line.variantId) : null
+      return {
+        ...line,
+        name: product.name || line.slug,
+        variantLabel: variant?.label || null,
+        priceNum: Number(variant?.priceNum) || Number(product.priceNum) || 0,
+      }
+    })
     // Create order record
     const orderData = {
       id: orderId,
       form: form || {},
-      items: safeItems,
+      items: snapshotItems,
     }
     await client.query(
       `INSERT INTO orders (id, data, email_status, created_at) VALUES ($1, $2::jsonb, 'created', NOW())`,
@@ -382,6 +410,86 @@ app.post('/api/checkout', async (req, res, next) => {
     }
 
     res.json({ ok: true, orderId })
+  } catch (err) {
+    try { await client.query('ROLLBACK') } catch {}
+    next(err)
+  } finally {
+    client.release()
+  }
+})
+
+const ORDER_STATUSES = ['new', 'confirmed', 'shipping', 'delivered', 'cancelled']
+
+function orderRow(row) {
+  return { id: row.id, data: row.data, status: row.status || 'new', email_status: row.email_status, created_at: row.created_at }
+}
+
+// GET orders (newest first; ?status= exact match, ?search= ILIKE on id / customer name / phone / email)
+app.get('/api/orders', async (req, res, next) => {
+  try {
+    const status = String(req.query.status || '').trim()
+    const search = String(req.query.search || '').trim()
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500)
+    const params = []
+    const conditions = []
+    if (status) { params.push(status); conditions.push(`status = $${params.length}`) }
+    if (search) {
+      params.push(`%${search}%`)
+      const p = `$${params.length}`
+      conditions.push(`(id ILIKE ${p} OR data->'form'->>'name' ILIKE ${p} OR data->'form'->>'phone' ILIKE ${p} OR data->'form'->>'email' ILIKE ${p})`)
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    params.push(limit)
+    const { rows } = await pool.query(`SELECT id, data, status, email_status, created_at FROM orders ${where} ORDER BY created_at DESC LIMIT $${params.length}`, params)
+    res.json(rows.map(orderRow))
+  } catch (err) {
+    next(err)
+  }
+})
+
+// GET one order
+app.get('/api/orders/:id', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(`SELECT id, data, status, email_status, created_at FROM orders WHERE id = $1`, [req.params.id])
+    if (!rows.length) return res.status(404).json({ error: 'Order not found' })
+    res.json(orderRow(rows[0]))
+  } catch (err) {
+    next(err)
+  }
+})
+
+// PATCH order status; cancelling restores stock, moving out of cancelled does not re-decrement
+app.patch('/api/orders/:id', async (req, res, next) => {
+  const status = String(req.body?.status || '').trim()
+  if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const { rows } = await client.query(`SELECT id, data, status, email_status, created_at FROM orders WHERE id = $1 FOR UPDATE`, [req.params.id])
+    if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found' }) }
+    const current = rows[0]
+    if (status === 'cancelled' && current.status !== 'cancelled') {
+      const items = Array.isArray(current.data?.items) ? current.data.items : []
+      const updatedProducts = new Map()
+      for (const line of items) {
+        const slug = String(line?.slug || '').trim()
+        if (!slug) continue
+        let row = updatedProducts.get(slug)
+        if (!row) {
+          row = await getProductBySlugForUpdate(client, slug)
+          if (!row) continue
+        }
+        const restored = applyStockRestore(row.data, line)
+        row = { ...row, data: restored.product }
+        updatedProducts.set(slug, row)
+      }
+      for (const row of updatedProducts.values()) {
+        await client.query(`UPDATE products SET data = $2::jsonb, updated_at = NOW() WHERE id = $1`, [row.id, JSON.stringify(row.data)])
+      }
+    }
+    const updated = await client.query(`UPDATE orders SET status = $2 WHERE id = $1 RETURNING id, data, status, email_status, created_at`, [req.params.id, status])
+    await client.query('COMMIT')
+    res.json(orderRow(updated.rows[0]))
   } catch (err) {
     try { await client.query('ROLLBACK') } catch {}
     next(err)
