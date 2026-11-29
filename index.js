@@ -599,6 +599,31 @@ app.post('/api/subcategories', async (req, res, next) => {
   }
 })
 
+// PUT single subcategory upsert (used by admin edit form)
+app.put('/api/subcategories/:slug', async (req, res, next) => {
+  const slug = String(req.params.slug || '').trim()
+  const newSlug = String(req.body?.slug || '').trim()
+  if (!slug || !newSlug) return res.status(400).json({ error: 'slug required' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    if (newSlug !== slug) await client.query('DELETE FROM subcategories WHERE slug = $1', [slug])
+    await client.query(
+      `INSERT INTO subcategories (slug, data, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (slug) DO UPDATE SET data = $2::jsonb, updated_at = NOW()`,
+      [newSlug, JSON.stringify(req.body)],
+    )
+    await client.query('COMMIT')
+    res.json(req.body)
+  } catch (err) {
+    await client.query('ROLLBACK')
+    next(err)
+  } finally {
+    client.release()
+  }
+})
+
 // DELETE single subcategory
 app.delete('/api/subcategories/:slug', async (req, res, next) => {
   const slug = String(req.params.slug || '').trim()
