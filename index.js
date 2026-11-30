@@ -125,6 +125,13 @@ async function initDb() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS articles (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
   await seedSiteContent()
 }
 
@@ -155,11 +162,81 @@ const SEED_PROJECT_PHOTOS = [
   { id: 'kho-hang-junger', src: '/projects/kho-hang-junger.jpg', caption: 'Hàng về kho: máy hút mùi Junger HRJ-701', date: '28/11/2026', order: 3 },
 ]
 
+const SEED_ARTICLES = [
+  {
+    "id": "5-luu-y-khi-chon-may-lanh-cho-van-phong-va-nha-xuong",
+    "slug": "5-luu-y-khi-chon-may-lanh-cho-van-phong-va-nha-xuong",
+    "title": "5 Lưu Ý Khi Chọn Máy Lạnh Cho Văn Phòng Và Nhà Xưởng",
+    "category": "Máy Lạnh",
+    "date": "20/07/2026",
+    "excerpt": "Chọn máy lạnh đúng công suất và thương hiệu là yếu tố quyết định hiệu quả làm lạnh và tiết kiệm điện. QMG HVAC chia sẻ những tiêu chí quan trọng giúp bạn quyết định đúng.",
+    "image": "https://images.unsplash.com/photo-1616486338812-3dadae4b4ace?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 1,
+    "body": "Chọn máy lạnh cho văn phòng hay nhà xưởng khác hẳn chọn máy cho phòng ngủ: không gian lớn hơn, nhiều người hơn, máy móc tỏa nhiệt nhiều hơn, và máy phải chạy liên tục nhiều giờ mỗi ngày. Chọn sai thì vừa tốn điện, vừa nhanh hỏng, vừa không đủ mát. Dưới đây là 5 lưu ý quan trọng nhất mà đội ngũ QMG HVAC rút ra từ thực tế thi công.\n\n## 1. Tính đúng công suất, đừng chọn theo cảm tính\nCông suất là yếu tố đầu tiên và quan trọng nhất. Phòng văn phòng 30m² có 10 người ngồi làm việc cùng máy tính, máy in sẽ cần công suất lớn hơn nhiều so với phòng ngủ cùng diện tích.\n- Công thức tham khảo: 600 BTU cho mỗi m² diện tích, cộng thêm 400–600 BTU cho mỗi người thường xuyên có mặt và thiết bị tỏa nhiệt lớn.\n- Với nhà xưởng có mái tôn, vách kính hướng tây hoặc trần cao trên 3,5m, nên cộng thêm 20–30% công suất.\n- Chọn thiếu công suất: máy chạy hết tải liên tục, không đủ lạnh, nhanh hỏng block. Chọn thừa quá nhiều: tốn tiền mua máy, máy chạy ngắt quãng, độ ẩm trong phòng cao gây khó chịu.\n\n## 2. Chọn đúng loại máy cho từng không gian\nKhông phải chỗ nào cũng hợp máy treo tường.\n- Văn phòng dưới 40m²: máy treo tường 1–2 HP là đủ, lắp nhanh, chi phí thấp.\n- Văn phòng lớn, showroom, nhà hàng: máy âm trần cassette thổi 4 hướng, gió đều, thẩm mỹ cao.\n- Nhà xưởng, kho, không gian mở lớn: máy tủ đứng công suất lớn hoặc hệ thống multi/VRF, làm lạnh được diện tích hàng trăm m².\n- Nếu cần làm lạnh nhiều phòng bằng một dàn nóng, hệ multi hoặc VRF sẽ gọn và tiết kiệm hơn nhiều máy rời.\n\n## 3. Ưu tiên máy Inverter và chỉ số CSPF cao\nMáy Inverter điều chỉnh tốc độ block theo nhu cầu thực tế thay vì bật/tắt liên tục như máy thường, nên tiết kiệm điện 30–50% khi chạy dài và giữ nhiệt độ ổn định hơn.\n- Xem chỉ số CSPF trên nhãn năng lượng: CSPF càng cao càng tiết kiệm. Máy 5 sao (CSPF từ 5.0 trở lên) là lựa chọn tốt cho nơi chạy 8–12 tiếng mỗi ngày.\n- Với văn phòng, tiền điện tiết kiệm được trong 2–3 năm thường đã đủ bù phần chênh lệch giá máy Inverter.\n\n## 4. Thương hiệu, bảo hành và linh kiện thay thế\nVăn phòng và nhà xưởng không thể để máy lạnh \"nằm\" chờ sửa nhiều ngày. Hãy chọn thương hiệu có trạm bảo hành gần, linh kiện sẵn, và chính sách bảo hành rõ ràng cho block.\n- Ưu tiên các hãng có đại lý chính hãng tại địa phương, tránh hàng trôi nổi không rõ nguồn gốc.\n- Hỏi rõ thời gian bảo hành block (thường 5–10 năm với hãng lớn) và điều kiện bảo hành khi lắp đặt cho công trình.\n- QMG HVAC là đại lý phân phối của nhiều thương hiệu như Panasonic, Daikin, Funiki, Midea, LG, Casper, Toshiba — máy chính hãng, bảo hành đầy đủ.\n\n## 5. Khảo sát vị trí lắp đặt trước khi chốt\nVị trí dàn lạnh, dàn nóng, đường ống đồng và đường thoát nước quyết định một nửa độ bền và hiệu quả của hệ thống.\n- Dàn lạnh nên đặt ở vị trí gió thổi đều khắp phòng, tránh thổi trực tiếp vào chỗ ngồi cố định.\n- Dàn nóng cần nơi thoáng, tránh nắng gắt trực tiếp và tránh đặt quá xa dàn lạnh (ống đồng càng dài càng hao gas, giảm hiệu suất).\n- Với nhà xưởng, cần tính trước tải điện: nhiều máy công suất lớn chạy cùng lúc có thể cần nâng cấp nguồn điện 3 pha.\n- Đội ngũ QMG HVAC khảo sát miễn phí trước khi báo giá, để phương án lắp đặt vừa đúng kỹ thuật vừa tối ưu chi phí. Liên hệ hotline 0938 777 888 để được tư vấn."
+  },
+  {
+    "id": "tan-suat-ve-sinh-may-lanh-ly-tuong",
+    "slug": "tan-suat-ve-sinh-may-lanh-ly-tuong",
+    "title": "Tần Suất Vệ Sinh Máy Lạnh Lý Tưởng – Giữ Hiệu Suất, Tiết Kiệm Chi Phí",
+    "category": "Bảo Trì",
+    "date": "15/07/2026",
+    "excerpt": "Máy lạnh cần vệ sinh định kỳ theo tần suất sử dụng và môi trường. QMG HVAC hướng dẫn chi tiết giúp thiết bị vận hành tốt hơn và tiết kiệm 15–30% điện năng.",
+    "image": "https://images.unsplash.com/photo-1621905251189-08b45d6a269e?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 2,
+    "body": "Máy lạnh bẩn là nguyên nhân phổ biến nhất khiến máy kém lạnh, hao điện và nhanh hỏng — nhưng lại là nguyên nhân dễ phòng tránh nhất. Chỉ cần vệ sinh đúng tần suất, máy chạy êm, mát sâu và bền hơn nhiều năm. Vậy bao lâu vệ sinh một lần là hợp lý?\n\n## Tần suất vệ sinh theo từng trường hợp\nKhông có một con số chung cho mọi nhà. Tần suất phụ thuộc vào mức độ sử dụng và môi trường xung quanh.\n- Hộ gia đình dùng 6–8 tiếng/ngày: vệ sinh 6 tháng một lần.\n- Hộ gia đình dùng thường xuyên, nhà gần đường lớn hoặc khu vực nhiều bụi: 3–4 tháng một lần.\n- Văn phòng, cửa hàng, quán ăn: 3 tháng một lần.\n- Nhà xưởng, khu vực nhiều bụi công nghiệp: 1–2 tháng một lần.\n- Máy mới lắp trong 3 tháng đầu nên kiểm tra một lần để đảm bảo dàn nóng, dàn lạnh và đường thoát nước hoạt động tốt.\n\n## Dấu hiệu máy đang \"kêu cứu\" vì bẩn\nĐừng đợi đến lịch hẹn mới vệ sinh. Nếu máy có những dấu hiệu sau, hãy vệ sinh ngay:\n- Gió thổi ra yếu, phòng lâu mát dù đã chỉnh nhiệt độ thấp.\n- Máy chạy ồn hơn bình thường, có mùi hôi hoặc mùi ẩm mốc khi bật.\n- Dàn lạnh rỉ nước, đóng tuyết hoặc có bụi bám dày ở cửa gió.\n- Tiền điện tăng bất thường trong khi thói quen sử dụng không đổi.\n\n## Máy bẩn tốn điện như thế nào?\nBụi bám trên lưới lọc và dàn lạnh cản luồng gió, khiến máy phải chạy lâu hơn và tải cao hơn mới đạt nhiệt độ cài đặt. Thực tế cho thấy máy bẩn có thể tốn thêm 15–30% điện năng so với máy sạch, chưa kể block phải làm việc quá tải sẽ giảm tuổi thọ.\n- Vệ sinh định kỳ là khoản chi nhỏ nhưng giúp tiết kiệm tiền điện mỗi tháng và tránh những lần sửa chữa tốn kém về sau.\n- Lưới lọc là phần người dùng có thể tự vệ sinh: tháo ra, rửa bằng nước sạch, phơi khô rồi lắp lại, khoảng 2 tuần một lần.\n\n## Vệ sinh chuyên nghiệp gồm những gì?\nVệ sinh tại nhà chỉ làm sạch được lưới lọc. Vệ sinh chuyên nghiệp của QMG HVAC sẽ làm sạch toàn bộ hệ thống: xịt rửa dàn lạnh, dàn nóng, kiểm tra gas, vệ sinh máng nước và đường ống thoát, kiểm tra quạt và block.\n- Toàn bộ quy trình mất khoảng 45–60 phút cho một máy treo tường.\n- Sau vệ sinh, kỹ thuật viên sẽ chạy thử, đo nhiệt độ gió ra và báo tình trạng máy cho khách.\n- Hiện QMG HVAC đang có chương trình tặng vệ sinh máy lạnh trị giá 250.000đ/máy khi mua máy mới. Liên hệ hotline 0938 777 888 để đặt lịch."
+  },
+  {
+    "id": "hvac-trung-tam-khac-gi-may-lanh-dan-dung",
+    "slug": "hvac-trung-tam-khac-gi-may-lanh-dan-dung",
+    "title": "HVAC Trung Tâm Khác Gì So Với Máy Lạnh Dân Dụng?",
+    "category": "HVAC",
+    "date": "10/07/2026",
+    "excerpt": "Hệ thống điều hòa trung tâm phù hợp với khách sạn, tòa nhà văn phòng và thương mại. QMG HVAC phân tích rõ ưu điểm, chi phí và điều kiện nên chọn.",
+    "image": "https://images.unsplash.com/photo-1504328345606-18bbc8c9d7d1?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 3,
+    "body": "Máy lạnh dân dụng (treo tường, tủ đứng) thì ai cũng quen. Nhưng với khách sạn, tòa nhà văn phòng, trung tâm thương mại, người ta lại dùng hệ thống HVAC trung tâm. Hai loại này khác nhau ở đâu, và khi nào nên chọn loại nào?\n\n## Hệ thống HVAC trung tâm là gì?\nHVAC là viết tắt của Heating, Ventilation and Air Conditioning — hệ thống điều hòa không khí trung tâm, dùng một hoặc vài tổ máy lớn (chiller, VRF/VRV) để cấp lạnh cho toàn bộ tòa nhà qua đường ống gió hoặc ống nước lạnh.\n- Mỗi phòng vẫn điều chỉnh được nhiệt độ riêng qua bộ điều khiển, nhưng \"trái tim\" của hệ thống chỉ có một.\n- Hệ thống còn tích hợp thông gió, cấp khí tươi và lọc không khí — điều mà máy lạnh dân dụng không làm được.\n\n## So sánh nhanh hai hệ thống\n- Quy mô: máy dân dụng phù hợp từng phòng dưới 60m²; HVAC trung tâm phù hợp tòa nhà, diện tích từ vài trăm đến hàng chục nghìn m².\n- Thẩm mỹ: HVAC trung tâm chỉ lộ miệng gió âm trần, không có dàn nóng treo lủng lẳng ngoài mặt tiền.\n- Tiện nghi: HVAC trung tâm cấp khí tươi liên tục, độ ẩm ổn định, không khí trong lành hơn trong không gian đông người.\n- Chi phí đầu tư: HVAC trung tâm cao hơn nhiều lúc ban đầu, nhưng hiệu quả theo quy mô lớn.\n- Bảo trì: HVAC trung tâm cần đội ngũ kỹ thuật chuyên nghiệp và lịch bảo trì định kỳ nghiêm ngặt; máy dân dụng thì đơn giản hơn.\n\n## Khi nào nên chọn HVAC trung tâm?\n- Khách sạn, resort, tòa nhà văn phòng, trung tâm thương mại, bệnh viện, trường học.\n- Công trình có yêu cầu cao về thẩm mỹ mặt đứng và chất lượng không khí.\n- Chủ đầu tư chấp nhận chi phí ban đầu cao để đổi lấy hiệu quả vận hành lâu dài và giá trị công trình.\n\n## Khi nào máy dân dụng là lựa chọn đúng?\n- Nhà ở, văn phòng nhỏ, cửa hàng, quán ăn dưới 200m².\n- Ngân sách hạn chế, cần lắp nhanh và thay thế từng máy độc lập khi hỏng.\n- Nhu cầu sử dụng không đồng đều giữa các phòng — máy dân dụng cho phép bật/tắt từng phòng riêng, không lãng phí.\n\n## Lời khuyên từ QMG HVAC\nKhông có hệ thống nào \"tốt nhất\" cho mọi công trình — chỉ có hệ thống phù hợp nhất với quy mô, ngân sách và nhu cầu sử dụng. Với công trình lớn, hãy để đơn vị thi công khảo sát và tính toán tải lạnh trước khi quyết định, vì chọn sai hệ thống sẽ tốn kém gấp nhiều lần khi sửa chữa về sau.\n- QMG HVAC thi công cả hai dòng: máy lạnh dân dụng cho nhà ở, văn phòng và hệ thống âm trần, VRF cho showroom, khách sạn, nhà xưởng. Liên hệ hotline 0938 777 888 để được khảo sát và tư vấn miễn phí."
+  },
+  {
+    "id": "may-lanh-inverter-co-thuc-su-tiet-kiem-dien",
+    "slug": "may-lanh-inverter-co-thuc-su-tiet-kiem-dien",
+    "title": "Máy Lạnh Inverter Có Thực Sự Tiết Kiệm Điện?",
+    "category": "Tiết Kiệm Điện",
+    "date": "05/07/2026",
+    "excerpt": "Máy Inverter tiết kiệm 30–50% điện khi dùng đúng cách, nhưng có những trường hợp nó không tiết kiệm hơn máy thường là bao. QMG HVAC giải thích rõ khi nào nên mua Inverter.",
+    "image": "https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 4,
+    "body": "Máy lạnh Inverter được quảng cáo là tiết kiệm điện 30–60%. Nhiều khách hàng của QMG HVAC vẫn thắc mắc: con số đó có thật không, và tại sao nhà mình dùng Inverter mà tiền điện vẫn cao? Câu trả lời là: Inverter tiết kiệm thật — nhưng chỉ khi dùng đúng cách.\n\n## Inverter hoạt động khác gì máy thường?\nMáy thường (non-Inverter) chỉ có hai trạng thái: chạy hết công suất hoặc tắt hẳn. Mỗi lần khởi động lại, block phải \"gồng\" lên rất tốn điện, nhiệt độ phòng cũng lên xuống thất thường.\n- Máy Inverter dùng biến tần để điều chỉnh tốc độ block theo nhu cầu: lúc mới bật chạy nhanh để làm lạnh, khi đủ lạnh thì chạy chậm rì rì để duy trì nhiệt độ.\n- Nhờ không phải bật/tắt liên tục, máy Inverter vừa êm hơn, vừa giữ nhiệt độ ổn định hơn, vừa tốn ít điện hơn — đặc biệt khi chạy dài.\n\n## Khi nào Inverter tiết kiệm rõ rệt?\n- Dùng liên tục 6–8 tiếng trở lên mỗi ngày: tiết kiệm 30–50% so với máy thường cùng công suất.\n- Phòng kín, ít thất thoát hơi lạnh: cửa đóng kín, ít người ra vào, tường không bị nắng chiếu trực tiếp.\n- Máy đúng công suất hoặc dư nhẹ: block không phải chạy hết tải liên tục.\n\n## Khi nào Inverter gần như không tiết kiệm?\n- Chỉ bật 1–2 tiếng rồi tắt: máy chưa kịp vào chế độ duy trì thì đã tắt, gần như không phát huy được ưu điểm biến tần.\n- Phòng hở, nhiều người ra vào, mái tôn nóng: máy phải chạy hết tải liên tục, lúc này Inverter cũng tốn điện như máy thường.\n- Chọn thiếu công suất: block chạy tối đa suốt ngày, vừa tốn điện vừa nhanh hỏng.\n\n## Cách dùng Inverter đúng để tiết kiệm điện thật\n- Đặt nhiệt độ 26–27°C, dùng thêm quạt để tăng cảm giác mát thay vì hạ xuống 20–22°C.\n- Hạn chế tắt/bật liên tục: ra ngoài dưới 30 phút thì cứ để máy chạy, tốn ít hơn khởi động lại.\n- Vệ sinh định kỳ 3–6 tháng một lần: dàn bẩn khiến máy chạy tải cao, \"ăn\" hết phần điện tiết kiệm được.\n- Xem chỉ số CSPF trên nhãn năng lượng: CSPF từ 5.0 trở lên (5 sao) là nhóm tiết kiệm nhất.\n\n## Có nên trả thêm tiền mua Inverter?\nNếu nhà bạn dùng máy lạnh mỗi ngày, dùng nhiều giờ và phòng tương đối kín — Inverter gần như luôn đáng tiền, phần chênh lệch thường thu hồi trong 2–3 năm tiền điện. Nếu chỉ dùng thỉnh thoảng vào mùa nóng, máy thường vẫn là lựa chọn hợp lý và tiết kiệm chi phí ban đầu.\n- Cần tư vấn chọn máy theo đúng nhu cầu và ngân sách? Liên hệ QMG HVAC qua hotline 0938 777 888."
+  },
+  {
+    "id": "cach-tinh-cong-suat-may-lanh-theo-dien-tich-phong",
+    "slug": "cach-tinh-cong-suat-may-lanh-theo-dien-tich-phong",
+    "title": "Cách Tính Công Suất Máy Lạnh Theo Diện Tích Phòng",
+    "category": "Hướng Dẫn",
+    "date": "28/06/2026",
+    "excerpt": "Chọn sai công suất là lỗi phổ biến nhất khi mua máy lạnh: thiếu thì không mát, thừa thì tốn tiền và ẩm. Hướng dẫn tính BTU/HP đúng cho từng loại phòng.",
+    "image": "https://images.unsplash.com/photo-1615874959474-d609969a20ed?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 5,
+    "body": "Mua máy lạnh mà chọn sai công suất thì dù máy có tốt đến đâu cũng không mát đúng ý: thiếu công suất thì máy gồng hết sức vẫn nóng, thừa công suất thì tốn tiền mua máy, tốn điện, lại còn ẩm khó chịu. Cách tính thì không khó — chỉ cần diện tích phòng và vài điều chỉnh nhỏ.\n\n## Công thức cơ bản: 600 BTU cho mỗi m²\nĐây là công thức được dùng phổ biến nhất tại Việt Nam cho phòng ở thông thường (trần cao khoảng 3m, tường gạch, không quá nắng).\n- Diện tích (m²) × 600 = số BTU cần thiết.\n- 1 HP ≈ 9.000 BTU, 1.5 HP ≈ 12.000 BTU, 2 HP ≈ 18.000 BTU, 2.5 HP ≈ 24.000 BTU.\n- Ví dụ: phòng 15m² cần khoảng 9.000 BTU → máy 1 HP. Phòng 20m² cần 12.000 BTU → máy 1.5 HP. Phòng 30m² cần 18.000 BTU → máy 2 HP.\n\n## Bảng chọn nhanh theo diện tích\n- Dưới 15m² (phòng ngủ nhỏ): 1 HP — 9.000 BTU.\n- 15–20m² (phòng ngủ lớn, phòng làm việc): 1.5 HP — 12.000 BTU.\n- 20–30m² (phòng khách vừa): 2 HP — 18.000 BTU.\n- 30–40m² (phòng khách lớn, văn phòng nhỏ): 2.5 HP — 24.000 BTU.\n- Trên 40m²: nên dùng máy 2.5 HP trở lên, máy âm trần hoặc tủ đứng.\n\n## Cộng thêm khi phòng có yếu tố đặc biệt\nCông thức 600 BTU/m² là mức cơ bản. Hãy cộng thêm trong các trường hợp sau:\n- Phòng hướng tây, mái tôn, vách kính nhiều: cộng 10–20%.\n- Trần cao trên 3,5m: tính theo thể tích (m³ × 200 BTU) thay vì diện tích.\n- Phòng thường xuyên có trên 4 người: cộng 400–600 BTU cho mỗi người thêm.\n- Phòng có nhiều thiết bị tỏa nhiệt (máy tính, bếp, tủ lạnh lớn): cộng 10–15%.\n- Văn phòng, quán ăn, cửa hàng: nhu cầu làm lạnh cao hơn nhà ở, nên cộng 20–30% so với công thức cơ bản.\n\n## Chọn thừa hay thiếu, cái nào tệ hơn?\n- Thiếu công suất tệ hơn: máy chạy hết tải liên tục, không đủ lạnh, tiền điện tăng, block nhanh hỏng.\n- Thừa nhẹ (khoảng nửa cấp HP) thì chấp nhận được, đặc biệt nếu sau này có thêm người hoặc thiết bị trong phòng.\n- Thừa quá nhiều: máy chạy ngắt quãng, không hút ẩm đủ nên phòng lạnh mà vẫn ẩm ướt, khó chịu; tiền mua máy cũng cao hơn vô ích.\n- Nguyên tắc của QMG HVAC: tính đúng, cộng đủ yếu tố, và khi phân vân giữa hai mức thì chọn mức lớn hơn — nhưng không vượt quá một cấp HP.\n\n## Khi nào cần khảo sát thực tế?\nVới phòng có hình dạng đặc biệt, nhiều vách kính, mái tôn hoặc nhà xưởng, công thức trên chỉ mang tính tham khảo. Kỹ thuật viên cần đến tận nơi để đo đạc, tính tải lạnh chính xác và tư vấn loại máy phù hợp.\n- QMG HVAC khảo sát và tư vấn miễn phí trước khi báo giá. Liên hệ hotline 0938 777 888."
+  },
+  {
+    "id": "dau-hieu-may-lanh-can-nap-gas-va-bao-duong",
+    "slug": "dau-hieu-may-lanh-can-nap-gas-va-bao-duong",
+    "title": "Dấu Hiệu Máy Lạnh Cần Nạp Gas Và Bảo Dưỡng",
+    "category": "Bảo Trì",
+    "date": "22/06/2026",
+    "excerpt": "Máy kém lạnh chưa chắc đã hết gas — nhiều trường hợp chỉ cần vệ sinh là mát lại. Nhận biết đúng dấu hiệu để tránh nạp gas oan và tốn tiền.",
+    "image": "https://images.unsplash.com/photo-1581092160562-40aa08e78837?fm=jpg&q=80&w=1200&auto=format&fit=crop",
+    "order": 6,
+    "body": "Máy lạnh đang chạy bình thường bỗng kém lạnh, nhiều người nghĩ ngay đến chuyện \"hết gas\" và gọi thợ nạp gas. Nhưng thực tế, máy kém lạnh có rất nhiều nguyên nhân — và nạp gas khi không cần thiết vừa tốn tiền, vừa có thể làm hỏng máy. Hãy nhận biết đúng dấu hiệu trước khi gọi thợ.\n\n## Dấu hiệu máy có thể thiếu gas\n- Gió thổi ra không lạnh hoặc chỉ hơi mát dù đã chỉnh nhiệt độ thấp và chạy lâu.\n- Dàn lạnh đóng tuyết, bám đá ở ống đồng hoặc đầu dàn lạnh.\n- Dàn nóng chạy nhưng quạt yếu, block ngắt liên tục hoặc chạy rất nóng.\n- Máy chạy lâu mà phòng không mát, tiền điện tăng cao bất thường.\n\n## Nhưng khoan đã — chưa chắc đã hết gas\nGas lạnh chạy trong hệ thống kín, bình thường không tự hao hụt. Nếu máy thiếu gas thì gần như chắc chắn hệ thống đang bị rò rỉ ở đâu đó. Và nhiều trường hợp máy kém lạnh không liên quan gì đến gas:\n- Lưới lọc và dàn lạnh bám bụi dày: gió không qua được, phòng lâu mát — vệ sinh là hết.\n- Dàn nóng bám bụi, đặt nơi bí gió: block quá nhiệt, tự ngắt để bảo vệ.\n- Hỏng tụ, hỏng quạt hoặc cảm biến nhiệt độ: máy chạy chập chờn, lúc lạnh lúc không.\n- Thiếu công suất so với phòng (đặc biệt khi mới cơi nới thêm diện tích): máy chạy hết sức vẫn không đủ lạnh.\n\n## Quy trình xử lý đúng khi máy kém lạnh\n- Bước 1: vệ sinh lưới lọc và kiểm tra dàn nóng có bị che chắn không. Nhiều máy mát lại ngay sau bước này.\n- Bước 2: gọi kỹ thuật viên kiểm tra áp suất gas bằng đồng hồ đo chuyên dụng — không đoán bằng cảm giác.\n- Bước 3: nếu thiếu gas, phải tìm và xử lý điểm rò rỉ trước (mối hàn, rắc co, ống đồng bị gập) rồi mới nạp gas bổ sung.\n- Bước 4: nạp đúng loại gas của máy (R32, R410A, R22) và đúng lượng theo thông số nhà sản xuất. Nạp thừa gas cũng hại như thiếu gas.\n- Tuyệt đối không tự ý nạp gas khi không có dụng cụ đo và không biết loại gas của máy.\n\n## Bảo dưỡng định kỳ giúp tránh hết gas\n- Vệ sinh 3–6 tháng một lần giúp phát hiện sớm các mối nối lỏng, ống đồng rò rỉ trước khi gas hao hụt nhiều.\n- Trong mỗi lần bảo dưỡng, kỹ thuật viên QMG HVAC đều kiểm tra áp suất gas, độ kín đường ống và tình trạng block.\n- Chi phí một lần bảo dưỡng thấp hơn nhiều so với chi phí nạp gas + sửa rò rỉ khi máy đã hỏng nặng.\n- Đặt lịch bảo dưỡng hoặc kiểm tra máy kém lạnh qua hotline 0938 777 888 — QMG HVAC phục vụ tận nơi."
+  }
+]
+
 async function seedSiteContent() {
   const seeds = [
     ['projects', SEED_PROJECTS],
     ['reels', SEED_REELS],
     ['project_photos', SEED_PROJECT_PHOTOS],
+    ['articles', SEED_ARTICLES],
   ]
   for (const [table, rows] of seeds) {
     const { rows: existing } = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`)
@@ -866,6 +943,10 @@ app.put('/api/reels', reelsApi.replaceAll)
 const projectPhotosApi = siteContentRoutes('project_photos')
 app.get('/api/project-photos', projectPhotosApi.list)
 app.put('/api/project-photos', projectPhotosApi.replaceAll)
+
+const articlesApi = siteContentRoutes('articles')
+app.get('/api/articles', articlesApi.list)
+app.put('/api/articles', articlesApi.replaceAll)
 
 // Error handler
 app.use((err, _req, res, _next) => {
