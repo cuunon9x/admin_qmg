@@ -4,8 +4,8 @@ import multer from 'multer'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import pg from 'pg'
 import crypto from 'crypto'
+import { Firestore } from '@google-cloud/firestore'
 import { v2 as cloudinary } from 'cloudinary'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
@@ -33,7 +33,6 @@ loadEnvFile(path.join(__dirname, '.env'))
 const PORT = Number(process.env.PORT || 3001)
 const CORS_ORIGIN = process.env.CORS_ORIGIN || '*'
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || ''
-const DATABASE_URL = process.env.DATABASE_URL
 const CLOUDINARY_URL = process.env.CLOUDINARY_URL
 const CLOUDINARY_VIDEO_FOLDER = process.env.CLOUDINARY_VIDEO_FOLDER || 'qmg/videos'
 let CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME
@@ -56,16 +55,36 @@ if ((!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) &&
   }
 }
 
-if (!DATABASE_URL) throw new Error('Missing DATABASE_URL in server/.env')
 if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
   throw new Error('Missing Cloudinary envs. Set CLOUDINARY_URL or CLOUDINARY_CLOUD_NAME/CLOUDINARY_API_KEY/CLOUDINARY_API_SECRET')
 }
 
-const { Pool } = pg
-const pool = new Pool({
-  connectionString: DATABASE_URL,
-  ssl: process.env.DB_SSL === 'false' ? false : { rejectUnauthorized: false },
-})
+// Firestore (Native mode) is the only datastore. Credentials come from
+// Application Default Credentials on Cloud Run; a base64 service-account
+// JSON key in FIRESTORE_KEY_JSON is accepted too (used by the Render
+// fallback, which has no ADC).
+const FIRESTORE_PROJECT_ID = process.env.FIRESTORE_PROJECT_ID || undefined
+const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID || '(default)'
+const firestoreOptions = { databaseId: FIRESTORE_DATABASE_ID }
+if (FIRESTORE_PROJECT_ID) firestoreOptions.projectId = FIRESTORE_PROJECT_ID
+if (process.env.FIRESTORE_KEY_JSON) {
+  const keyJson = JSON.parse(Buffer.from(process.env.FIRESTORE_KEY_JSON, 'base64').toString('utf8'))
+  firestoreOptions.credentials = { client_email: keyJson.client_email, private_key: keyJson.private_key }
+  if (keyJson.project_id && !firestoreOptions.projectId) firestoreOptions.projectId = keyJson.project_id
+}
+const db = new Firestore(firestoreOptions)
+const coll = (name) => db.collection(name)
+const nowIso = () => new Date().toISOString()
+// Firestore rejects undefined values; a JSON round-trip drops them (and
+// normalises NaN/Infinity to null) so admin payloads always store cleanly.
+const clean = (value) => JSON.parse(JSON.stringify(value))
+const byIdAsc = (a, b) => (Number(a?.id) || 0) - (Number(b?.id) || 0)
+const byOrderThenSlug = (a, b) => {
+  const oa = Number(a?.order), ob = Number(b?.order)
+  const na = Number.isFinite(oa) ? oa : Infinity, nb = Number.isFinite(ob) ? ob : Infinity
+  if (na !== nb) return na - nb
+  return String(a?.slug ?? a?.id ?? '').localeCompare(String(b?.slug ?? b?.id ?? ''))
+}
 
 cloudinary.config({
   cloud_name: CLOUDINARY_CLOUD_NAME,
@@ -74,64 +93,8 @@ cloudinary.config({
 })
 
 async function initDb() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS products (
-      id INTEGER PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS categories (
-      slug TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS subcategories (
-      slug TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS orders (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      email_status TEXT NOT NULL DEFAULT 'created',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'`)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS projects (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS reels (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS project_photos (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS articles (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `)
+  // Firestore creates collections implicitly on first write; there is no
+  // schema to create. Seed the admin-managed site content when empty.
   await seedSiteContent()
 }
 
@@ -239,14 +202,13 @@ async function seedSiteContent() {
     ['articles', SEED_ARTICLES],
   ]
   for (const [table, rows] of seeds) {
-    const { rows: existing } = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`)
-    if (existing[0]?.n > 0) continue
+    const existing = await coll(table).limit(1).get()
+    if (!existing.empty) continue
+    const batch = db.batch()
     for (const row of rows) {
-      await pool.query(
-        `INSERT INTO ${table} (id, data, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (id) DO NOTHING`,
-        [row.id, JSON.stringify(row)],
-      )
+      batch.set(coll(table).doc(row.id), clean({ ...row, updatedAt: nowIso() }))
     }
+    await batch.commit()
     console.log(`Seeded ${table}: ${rows.length} rows`)
   }
 }
@@ -257,6 +219,7 @@ app.set('trust proxy', 1)
 app.use(helmet())
 app.use(cors({
   origin: CORS_ORIGIN === '*' ? true : CORS_ORIGIN,
+  credentials: CORS_ORIGIN !== '*',
 }))
 app.use(express.json({ limit: '2mb' }))
 
@@ -268,14 +231,178 @@ const apiLimiter = rateLimit({
   message: { error: 'Too many requests, please try again later.' },
 })
 
-function requireAdminApiKey(req, res, next) {
-  // Public endpoints (no admin key)
-  if (req.originalUrl && (req.originalUrl.startsWith('/api/send-email') || req.originalUrl.startsWith('/api/checkout'))) return next()
-  if (!ADMIN_API_KEY) return next()
-  const incomingKey = req.headers['x-admin-api-key']
-  if (incomingKey !== ADMIN_API_KEY) return res.status(401).json({ error: 'Unauthorized' })
+// ── Layer 1 bot protection: per-endpoint rate limits + read cache ──
+// Public GETs are the Firestore-cost risk: one full catalog load reads
+// ~63 docs and the free tier allows 50k reads/day. A 60s in-memory cache
+// means a bot hammering a GET endpoint costs ~1 Firestore read per minute
+// instead of one read per request. The cache is cleared on every write.
+const readCache = new Map()
+const READ_CACHE_TTL_MS = 60_000
+const READ_CACHE_MAX_ENTRIES = 500
+
+function cacheGet(req, res, next) {
+  const key = req.originalUrl
+  const hit = readCache.get(key)
+  if (hit && hit.expiresAt > Date.now()) {
+    res.set('X-Cache', 'HIT')
+    return res.json(hit.body)
+  }
+  const origJson = res.json.bind(res)
+  res.json = (body) => {
+    if (res.statusCode === 200 && readCache.size < READ_CACHE_MAX_ENTRIES) {
+      readCache.set(key, { body, expiresAt: Date.now() + READ_CACHE_TTL_MS })
+    }
+    res.set('X-Cache', 'MISS')
+    return origJson(body)
+  }
   next()
 }
+
+function bustCache() {
+  readCache.clear()
+}
+
+// Stricter limits for the abuse-prone endpoints (on top of the general
+// apiLimiter): reads 60/min/IP, checkout 5/min/IP, contact email 5/hour/IP.
+// A normal page load makes ~7 GETs, so 60/min still allows several full
+// loads per minute per IP.
+const readLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later.' },
+})
+
+const checkoutLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many orders, please try again later.' },
+})
+
+const emailLimiter = rateLimit({
+  windowMs: 60 * 60_000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many messages, please try again later.' },
+})
+
+// ── Cloudflare Turnstile (bot check for public forms) ──
+// TURNSTILE_SECRET_KEY must be set on Cloud Run for enforcement. Until it
+// is set, verification is skipped (fail-open) so checkout/contact keep
+// working; the server logs a warning at startup in that case.
+const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || ''
+if (!TURNSTILE_SECRET_KEY) {
+  console.warn('[turnstile] TURNSTILE_SECRET_KEY is not set - form bot check is OFF')
+}
+
+async function verifyTurnstile(token, remoteIp) {
+  if (!TURNSTILE_SECRET_KEY) return true
+  if (!token || typeof token !== 'string') return false
+  try {
+    const params = new URLSearchParams({ secret: TURNSTILE_SECRET_KEY, response: token })
+    if (remoteIp) params.set('remoteip', remoteIp)
+    const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body: params,
+    })
+    const data = await resp.json()
+    return data?.success === true
+  } catch (err) {
+    console.error('[turnstile] siteverify failed:', err.message)
+    return false
+  }
+}
+
+async function requireTurnstile(req, res, next) {
+  const token = req.body?.turnstileToken || req.body?.['cf-turnstile-response'] || ''
+  const remoteIp = req.headers['x-forwarded-for']?.toString().split(',')[0].trim() || req.ip || ''
+  const ok = await verifyTurnstile(token, remoteIp)
+  if (!ok) return res.status(403).json({ error: 'Bot check failed, please try again.' })
+  next()
+}
+
+// ── Server-side admin auth (proposal 2) ──
+// The admin password / API key used to be baked into the public JS bundle,
+// so anyone could call the write endpoints. Now mutations (and order reads,
+// which contain customer PII) require a session cookie issued by
+// POST /api/admin/login. Catalog GETs are public (that data is on the site
+// already). The cookie is SameSite=None; Secure because the admin UI runs
+// on dienmayqmg.com while the API is on *.run.app (cross-origin), so the
+// frontend must send credentials: 'include' on admin requests.
+// Sessions live in memory (one Cloud Run instance, max-instances 1).
+const ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const ADMIN_SESSION_COOKIE = 'qmg_admin_session'
+const adminSessions = new Map() // sid -> createdAt ms
+const ADMIN_SESSION_PASSWORD = process.env.ADMIN_PASSWORD || ADMIN_API_KEY || ''
+if (!process.env.ADMIN_PASSWORD) {
+  console.warn('[admin-auth] ADMIN_PASSWORD is not set - session password falls back to ADMIN_API_KEY')
+}
+
+function hashSecret(value) {
+  return crypto.createHash('sha256').update(String(value || '')).digest()
+}
+
+function sessionIdFromReq(req) {
+  const header = req.headers.cookie || ''
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=')
+    if (k === ADMIN_SESSION_COOKIE) return decodeURIComponent(rest.join('='))
+  }
+  return ''
+}
+
+function isValidSession(req) {
+  const sid = sessionIdFromReq(req)
+  if (!sid) return false
+  const createdAt = adminSessions.get(sid)
+  if (!createdAt) return false
+  if (Date.now() - createdAt > ADMIN_SESSION_TTL_MS) {
+    adminSessions.delete(sid)
+    return false
+  }
+  return true
+}
+
+// Public catalog GETs (data already on the public site). Order reads are
+// NOT public: they contain customer names, emails, phones and addresses.
+const PUBLIC_GETS = new Set([
+  '/api/products',
+  '/api/categories',
+  '/api/subcategories',
+  '/api/projects',
+  '/api/reels',
+  '/api/project-photos',
+  '/api/articles',
+  '/api/health',
+])
+
+function requireAuthForWrites(req, res, next) {
+  if (
+    req.originalUrl.startsWith('/api/admin/login') ||
+    req.originalUrl.startsWith('/api/admin/logout') ||
+    req.originalUrl.startsWith('/api/admin/session') ||
+    req.originalUrl.startsWith('/api/send-email') ||
+    req.originalUrl.startsWith('/api/checkout')
+  ) return next()
+  if (req.method === 'GET') {
+    const path = req.originalUrl.split('?')[0]
+    if (PUBLIC_GETS.has(path)) return next()
+  }
+  if (isValidSession(req)) return next()
+  return res.status(401).json({ error: 'Unauthorized' })
+}
+
+const loginLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts, please try again later.' },
+})
 
 function getVariantStock(v) {
   const n = Number(v?.stock)
@@ -308,13 +435,13 @@ function normalizeVariants(product) {
   }
 }
 
-async function getProductBySlugForUpdate(client, slug) {
-  const { rows } = await client.query(
-    `SELECT id, data FROM products WHERE data->>'slug' = $1 FOR UPDATE`,
-    [slug],
-  )
-  if (!rows.length) return null
-  return { id: rows[0].id, data: rows[0].data }
+// Inside a Firestore transaction: find a product by its slug. Returns
+// { ref, data } or null.
+async function getProductBySlug(tx, slug) {
+  const snap = await tx.get(coll('products').where('slug', '==', slug).limit(1))
+  if (snap.empty) return null
+  const doc = snap.docs[0]
+  return { ref: doc.ref, data: doc.data() }
 }
 
 function applyStockDecrement(productData, line) {
@@ -428,7 +555,7 @@ function uploadRateLimit(req, res, next) {
 
 app.get('/api/health', async (_req, res, next) => {
   try {
-    await pool.query('SELECT 1')
+    await coll('products').limit(1).get()
     res.json({
       ok: true,
       service: 'qmg-admin-api',
@@ -441,11 +568,47 @@ app.get('/api/health', async (_req, res, next) => {
 })
 
 app.use('/api', apiLimiter)
-app.use('/api', requireAdminApiKey)
+app.use('/api', requireAuthForWrites)
+
+// ── Admin session login ──
+app.post('/api/admin/login', loginLimiter, (req, res) => {
+  const password = String(req.body?.password || '')
+  const ha = hashSecret(password)
+  const hb = hashSecret(ADMIN_SESSION_PASSWORD)
+  const ok = ADMIN_SESSION_PASSWORD !== '' && ha.length === hb.length && crypto.timingSafeEqual(ha, hb)
+  if (!ok) return res.status(401).json({ error: 'Invalid password' })
+  const sid = crypto.randomBytes(32).toString('hex')
+  adminSessions.set(sid, Date.now())
+  if (adminSessions.size > 1000) {
+    const now = Date.now()
+    for (const [id, ts] of adminSessions) {
+      if (now - ts > ADMIN_SESSION_TTL_MS) adminSessions.delete(id)
+    }
+  }
+  res.cookie('qmg_admin_session', sid, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    path: '/',
+    maxAge: ADMIN_SESSION_TTL_MS,
+  })
+  res.json({ ok: true })
+})
+
+app.post('/api/admin/logout', (req, res) => {
+  const sid = sessionIdFromReq(req)
+  if (sid) adminSessions.delete(sid)
+  res.clearCookie('qmg_admin_session', { httpOnly: true, secure: true, sameSite: 'none', path: '/' })
+  res.json({ ok: true })
+})
+
+app.get('/api/admin/session', (req, res) => {
+  res.json({ authenticated: isValidSession(req) })
+})
 
 // ── Public send email (Resend) ─────────────────────────────
 // Used by frontend contact/checkout forms.
-app.post('/api/send-email', async (req, res, next) => {
+app.post('/api/send-email', emailLimiter, requireTurnstile, async (req, res, next) => {
   try {
     const { subject, fields } = req.body || {}
     const result = await sendResendEmail({ subject, fields })
@@ -456,7 +619,7 @@ app.post('/api/send-email', async (req, res, next) => {
 })
 
 // ── Public checkout: verify stock + decrement in DB + email ──
-app.post('/api/checkout', async (req, res, next) => {
+app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, next) => {
   const { form, items } = req.body || {}
   if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: 'Expected items array' })
 
@@ -471,71 +634,58 @@ app.post('/api/checkout', async (req, res, next) => {
   if (!safeItems.length) return res.status(400).json({ error: 'No valid items' })
 
   const orderId = crypto.randomUUID()
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-
-    // Lock & update each product row (by slug)
-    const updatedProducts = new Map()
-    for (const line of safeItems) {
-      const key = line.slug
-      let row = updatedProducts.get(key)
-      if (!row) {
-        row = await getProductBySlugForUpdate(client, line.slug)
-        if (!row) {
-          await client.query('ROLLBACK')
-          return res.status(400).json({ error: `Không tìm thấy sản phẩm: ${line.slug}` })
+    // Atomically verify stock + decrement in a Firestore transaction, then
+    // create the order. Business errors carry a statusCode for the handler.
+    await db.runTransaction(async (tx) => {
+      const updatedProducts = new Map()
+      for (const line of safeItems) {
+        const key = line.slug
+        let entry = updatedProducts.get(key)
+        if (!entry) {
+          entry = await getProductBySlug(tx, line.slug)
+          if (!entry) {
+            const err = new Error(`Không tìm thấy sản phẩm: ${line.slug}`)
+            err.statusCode = 400
+            throw err
+          }
         }
+        const applied = applyStockDecrement(entry.data, line)
+        if (!applied.ok) {
+          const err = new Error(applied.code || 'OUT_OF_STOCK')
+          err.statusCode = 409
+          err.stock = applied.stock ?? null
+          err.slug = line.slug
+          err.variantId = line.variantId
+          throw err
+        }
+        entry = { ...entry, data: applied.product }
+        updatedProducts.set(key, entry)
       }
 
-      const applied = applyStockDecrement(row.data, line)
-      if (!applied.ok) {
-        await client.query('ROLLBACK')
-        return res.status(409).json({
-          error: applied.code || 'OUT_OF_STOCK',
-          message: 'Sản phẩm/biến thể không đủ tồn kho',
-          slug: line.slug,
-          variantId: line.variantId,
-          stock: applied.stock ?? null,
-        })
+      for (const entry of updatedProducts.values()) {
+        tx.set(entry.ref, clean({ ...entry.data, updatedAt: nowIso() }))
       }
 
-      row = { ...row, data: applied.product }
-      updatedProducts.set(key, row)
-    }
-
-    // Persist updated products
-    for (const row of updatedProducts.values()) {
-      await client.query(
-        `UPDATE products SET data = $2::jsonb, updated_at = NOW() WHERE id = $1`,
-        [row.id, JSON.stringify(row.data)],
-      )
-    }
-
-    // Snapshot name / variant label / unit price at order time (from the loaded product rows)
-    const snapshotItems = safeItems.map((line) => {
-      const row = updatedProducts.get(line.slug)
-      const product = row?.data || {}
-      const variant = Array.isArray(product.variants) ? product.variants.find((v) => v?.id === line.variantId) : null
-      return {
-        ...line,
-        name: product.name || line.slug,
-        variantLabel: variant?.label || null,
-        priceNum: Number(variant?.priceNum) || Number(product.priceNum) || 0,
+      // Snapshot name / variant label / unit price at order time (from the loaded product rows)
+      const snapshotItems = safeItems.map((line) => {
+        const entry = updatedProducts.get(line.slug)
+        const product = entry?.data || {}
+        const variant = Array.isArray(product.variants) ? product.variants.find((v) => v?.id === line.variantId) : null
+        return {
+          ...line,
+          name: product.name || line.slug,
+          variantLabel: variant?.label || null,
+          priceNum: Number(variant?.priceNum) || Number(product.priceNum) || 0,
+        }
+      })
+      const orderData = {
+        id: orderId,
+        form: form || {},
+        items: snapshotItems,
       }
+      tx.set(coll('orders').doc(orderId), clean({ ...orderData, status: 'new', email_status: 'created', created_at: nowIso() }))
     })
-    // Create order record
-    const orderData = {
-      id: orderId,
-      form: form || {},
-      items: snapshotItems,
-    }
-    await client.query(
-      `INSERT INTO orders (id, data, email_status, created_at) VALUES ($1, $2::jsonb, 'created', NOW())`,
-      [orderId, JSON.stringify(orderData)],
-    )
-
-    await client.query('COMMIT')
 
     // Send email after commit, then update status
     try {
@@ -548,56 +698,71 @@ app.post('/api/checkout', async (req, res, next) => {
           order_items: safeItems.map((l) => `${l.slug}${l.variantId ? ` (${l.variantId})` : ''} x${l.qty}`).join('\n'),
         },
       })
-      await pool.query(`UPDATE orders SET email_status = 'emailed' WHERE id = $1`, [orderId])
+      await coll('orders').doc(orderId).update({ email_status: 'emailed' })
     } catch (err) {
-      await pool.query(`UPDATE orders SET email_status = 'email_failed' WHERE id = $1`, [orderId])
+      await coll('orders').doc(orderId).update({ email_status: 'email_failed' })
+      bustCache()
       return res.status(502).json({ error: 'EMAIL_FAILED', message: 'Đã giữ tồn kho nhưng gửi email thất bại', orderId })
     }
 
+    bustCache()
     res.json({ ok: true, orderId })
   } catch (err) {
-    try { await client.query('ROLLBACK') } catch {}
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({
+        error: err.statusCode === 409 ? (err.message || 'OUT_OF_STOCK') : err.message,
+        message: err.statusCode === 409 ? 'Sản phẩm/biến thể không đủ tồn kho' : err.message,
+        slug: err.slug,
+        variantId: err.variantId,
+        stock: err.stock ?? null,
+      })
+    }
     next(err)
-  } finally {
-    client.release()
   }
 })
 
 const ORDER_STATUSES = ['new', 'confirmed', 'shipping', 'delivered', 'cancelled']
 
-function orderRow(row) {
-  return { id: row.id, data: row.data, status: row.status || 'new', email_status: row.email_status, created_at: row.created_at }
+function orderFromDoc(doc) {
+  const f = doc.data()
+  return {
+    id: doc.id,
+    data: { id: doc.id, form: f.form || {}, items: Array.isArray(f.items) ? f.items : [] },
+    status: f.status || 'new',
+    email_status: f.email_status,
+    created_at: f.created_at,
+  }
 }
 
 // GET orders (newest first; ?status= exact match, ?search= ILIKE on id / customer name / phone / email)
-app.get('/api/orders', async (req, res, next) => {
+app.get('/api/orders', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const status = String(req.query.status || '').trim()
-    const search = String(req.query.search || '').trim()
+    const search = String(req.query.search || '').trim().toLowerCase()
     const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500)
-    const params = []
-    const conditions = []
-    if (status) { params.push(status); conditions.push(`status = $${params.length}`) }
+    const snap = await coll('orders').get()
+    let orders = snap.docs.map(orderFromDoc)
+    if (status) orders = orders.filter((o) => o.status === status)
     if (search) {
-      params.push(`%${search}%`)
-      const p = `$${params.length}`
-      conditions.push(`(id ILIKE ${p} OR data->'form'->>'name' ILIKE ${p} OR data->'form'->>'phone' ILIKE ${p} OR data->'form'->>'email' ILIKE ${p})`)
+      orders = orders.filter((o) => {
+        const hay = [o.id, o.data?.form?.name, o.data?.form?.phone, o.data?.form?.email]
+          .filter(Boolean).join(' ').toLowerCase()
+        return hay.includes(search)
+      })
     }
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
-    params.push(limit)
-    const { rows } = await pool.query(`SELECT id, data, status, email_status, created_at FROM orders ${where} ORDER BY created_at DESC LIMIT $${params.length}`, params)
-    res.json(rows.map(orderRow))
+    orders.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+    res.json(orders.slice(0, limit))
   } catch (err) {
     next(err)
   }
 })
 
 // GET one order
-app.get('/api/orders/:id', async (req, res, next) => {
+app.get('/api/orders/:id', readLimiter, cacheGet, async (req, res, next) => {
   try {
-    const { rows } = await pool.query(`SELECT id, data, status, email_status, created_at FROM orders WHERE id = $1`, [req.params.id])
-    if (!rows.length) return res.status(404).json({ error: 'Order not found' })
-    res.json(orderRow(rows[0]))
+    const doc = await coll('orders').doc(req.params.id).get()
+    if (!doc.exists) return res.status(404).json({ error: 'Order not found' })
+    res.json(orderFromDoc(doc))
   } catch (err) {
     next(err)
   }
@@ -607,47 +772,51 @@ app.get('/api/orders/:id', async (req, res, next) => {
 app.patch('/api/orders/:id', async (req, res, next) => {
   const status = String(req.body?.status || '').trim()
   if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status' })
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-    const { rows } = await client.query(`SELECT id, data, status, email_status, created_at FROM orders WHERE id = $1 FOR UPDATE`, [req.params.id])
-    if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Order not found' }) }
-    const current = rows[0]
-    if (status === 'cancelled' && current.status !== 'cancelled') {
-      const items = Array.isArray(current.data?.items) ? current.data.items : []
-      const updatedProducts = new Map()
-      for (const line of items) {
-        const slug = String(line?.slug || '').trim()
-        if (!slug) continue
-        let row = updatedProducts.get(slug)
-        if (!row) {
-          row = await getProductBySlugForUpdate(client, slug)
-          if (!row) continue
+    const updated = await db.runTransaction(async (tx) => {
+      const ref = coll('orders').doc(req.params.id)
+      const snap = await tx.get(ref)
+      if (!snap.exists) {
+        const err = new Error('Order not found')
+        err.statusCode = 404
+        throw err
+      }
+      const current = orderFromDoc(snap)
+      if (status === 'cancelled' && current.status !== 'cancelled') {
+        const items = Array.isArray(current.data?.items) ? current.data.items : []
+        const updatedProducts = new Map()
+        for (const line of items) {
+          const slug = String(line?.slug || '').trim()
+          if (!slug) continue
+          let entry = updatedProducts.get(slug)
+          if (!entry) {
+            entry = await getProductBySlug(tx, slug)
+            if (!entry) continue
+          }
+          const restored = applyStockRestore(entry.data, line)
+          entry = { ...entry, data: restored.product }
+          updatedProducts.set(slug, entry)
         }
-        const restored = applyStockRestore(row.data, line)
-        row = { ...row, data: restored.product }
-        updatedProducts.set(slug, row)
+        for (const entry of updatedProducts.values()) {
+          tx.set(entry.ref, clean({ ...entry.data, updatedAt: nowIso() }))
+        }
       }
-      for (const row of updatedProducts.values()) {
-        await client.query(`UPDATE products SET data = $2::jsonb, updated_at = NOW() WHERE id = $1`, [row.id, JSON.stringify(row.data)])
-      }
-    }
-    const updated = await client.query(`UPDATE orders SET status = $2 WHERE id = $1 RETURNING id, data, status, email_status, created_at`, [req.params.id, status])
-    await client.query('COMMIT')
-    res.json(orderRow(updated.rows[0]))
+      tx.update(ref, { status })
+      return { ...current, status }
+    })
+    bustCache()
+    res.json(updated)
   } catch (err) {
-    try { await client.query('ROLLBACK') } catch {}
+    if (err.statusCode === 404) return res.status(404).json({ error: 'Order not found' })
     next(err)
-  } finally {
-    client.release()
   }
 })
 
 // GET products (optionally paginated/search by query params)
-app.get('/api/products', async (req, res, next) => {
+app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT data FROM products ORDER BY id ASC')
-    const products = rows.map(r => r.data)
+    const snap = await coll('products').get()
+    const products = snap.docs.map((d) => d.data()).sort(byIdAsc)
 
     const page = Number(req.query.page || 1)
     const pageSize = Number(req.query.pageSize || 20)
@@ -701,30 +870,22 @@ app.get('/api/products', async (req, res, next) => {
 // PUT overwrite all products (admin saves)
 app.put('/api/products', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
-
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-    await client.query('DELETE FROM products')
-
+    const batch = db.batch()
+    const existing = await coll('products').get()
+    existing.docs.forEach((d) => batch.delete(d.ref))
     let nextId = 1
     for (const item of req.body) {
       const productId = Number(item?.id) || nextId
       nextId = Math.max(nextId, productId + 1)
       const productData = { ...item, id: productId }
-      await client.query(
-        `INSERT INTO products (id, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
-        [productId, JSON.stringify(productData)],
-      )
+      batch.set(coll('products').doc(String(productId)), clean({ ...productData, updatedAt: nowIso() }))
     }
-
-    await client.query('COMMIT')
+    await batch.commit()
+    bustCache()
     res.json({ ok: true, count: req.body.length })
   } catch (err) {
-    await client.query('ROLLBACK')
     next(err)
-  } finally {
-    client.release()
   }
 })
 
@@ -751,10 +912,10 @@ app.post('/api/upload-video', uploadRateLimit, uploadVideo.single('video'), asyn
 })
 
 // GET all categories
-app.get('/api/categories', async (_req, res, next) => {
+app.get('/api/categories', readLimiter, cacheGet, async (_req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT data FROM categories ORDER BY (data->>\'order\')::int ASC, slug ASC')
-    res.json(rows.map(r => r.data))
+    const snap = await coll('categories').get()
+    res.json(snap.docs.map((d) => d.data()).sort(byOrderThenSlug))
   } catch (err) {
     next(err)
   }
@@ -763,44 +924,31 @@ app.get('/api/categories', async (_req, res, next) => {
 // PUT overwrite all categories
 app.put('/api/categories', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
-
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-    await client.query('DELETE FROM categories')
-
+    const batch = db.batch()
+    const existing = await coll('categories').get()
+    existing.docs.forEach((d) => batch.delete(d.ref))
     for (const item of req.body) {
       const slug = String(item?.slug || '').trim()
       if (!slug) continue
-      await client.query(
-        `INSERT INTO categories (slug, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
-        [slug, JSON.stringify(item)],
-      )
+      batch.set(coll('categories').doc(slug), clean({ ...item, updatedAt: nowIso() }))
     }
-
-    await client.query('COMMIT')
+    await batch.commit()
+    bustCache()
     res.json({ ok: true, count: req.body.length })
   } catch (err) {
-    await client.query('ROLLBACK')
     next(err)
-  } finally {
-    client.release()
   }
 })
 
 // GET all subcategories (optionally filter by parentSlug)
-app.get('/api/subcategories', async (req, res, next) => {
+app.get('/api/subcategories', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const parentSlug = String(req.query.parentSlug || '').trim()
-    let query = `SELECT data FROM subcategories`
-    const params = []
-    if (parentSlug) {
-      query += ` WHERE data->>'parentSlug' = $1`
-      params.push(parentSlug)
-    }
-    query += ` ORDER BY (data->>'order')::int ASC, slug ASC`
-    const { rows } = await pool.query(query, params)
-    res.json(rows.map(r => r.data))
+    const snap = await coll('subcategories').get()
+    let items = snap.docs.map((d) => d.data())
+    if (parentSlug) items = items.filter((i) => i?.parentSlug === parentSlug)
+    res.json(items.sort(byOrderThenSlug))
   } catch (err) {
     next(err)
   }
@@ -809,28 +957,20 @@ app.get('/api/subcategories', async (req, res, next) => {
 // PUT overwrite all subcategories
 app.put('/api/subcategories', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
-
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-    await client.query('DELETE FROM subcategories')
-
+    const batch = db.batch()
+    const existing = await coll('subcategories').get()
+    existing.docs.forEach((d) => batch.delete(d.ref))
     for (const item of req.body) {
       const slug = String(item?.slug || '').trim()
       if (!slug) continue
-      await client.query(
-        `INSERT INTO subcategories (slug, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
-        [slug, JSON.stringify(item)],
-      )
+      batch.set(coll('subcategories').doc(slug), clean({ ...item, updatedAt: nowIso() }))
     }
-
-    await client.query('COMMIT')
+    await batch.commit()
+    bustCache()
     res.json({ ok: true, count: req.body.length })
   } catch (err) {
-    await client.query('ROLLBACK')
     next(err)
-  } finally {
-    client.release()
   }
 })
 
@@ -840,12 +980,8 @@ app.post('/api/subcategories', async (req, res, next) => {
   if (!slug) return res.status(400).json({ error: 'slug required' })
 
   try {
-    await pool.query(
-      `INSERT INTO subcategories (slug, data, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (slug) DO UPDATE SET data = $2::jsonb, updated_at = NOW()`,
-      [slug, JSON.stringify(req.body)],
-    )
+    await coll('subcategories').doc(slug).set(clean({ ...req.body, updatedAt: nowIso() }))
+    bustCache()
     res.json({ ok: true, slug })
   } catch (err) {
     next(err)
@@ -857,23 +993,15 @@ app.put('/api/subcategories/:slug', async (req, res, next) => {
   const slug = String(req.params.slug || '').trim()
   const newSlug = String(req.body?.slug || '').trim()
   if (!slug || !newSlug) return res.status(400).json({ error: 'slug required' })
-  const client = await pool.connect()
   try {
-    await client.query('BEGIN')
-    if (newSlug !== slug) await client.query('DELETE FROM subcategories WHERE slug = $1', [slug])
-    await client.query(
-      `INSERT INTO subcategories (slug, data, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (slug) DO UPDATE SET data = $2::jsonb, updated_at = NOW()`,
-      [newSlug, JSON.stringify(req.body)],
-    )
-    await client.query('COMMIT')
+    const batch = db.batch()
+    if (newSlug !== slug) batch.delete(coll('subcategories').doc(slug))
+    batch.set(coll('subcategories').doc(newSlug), clean({ ...req.body, updatedAt: nowIso() }))
+    await batch.commit()
+    bustCache()
     res.json(req.body)
   } catch (err) {
-    await client.query('ROLLBACK')
     next(err)
-  } finally {
-    client.release()
   }
 })
 
@@ -882,7 +1010,8 @@ app.delete('/api/subcategories/:slug', async (req, res, next) => {
   const slug = String(req.params.slug || '').trim()
   if (!slug) return res.status(400).json({ error: 'slug required' })
   try {
-    await pool.query('DELETE FROM subcategories WHERE slug = $1', [slug])
+    await coll('subcategories').doc(slug).delete()
+    bustCache()
     res.json({ ok: true, slug })
   } catch (err) {
     next(err)
@@ -896,56 +1025,49 @@ function siteContentRoutes(table) {
   return {
     list: async (_req, res, next) => {
       try {
-        const { rows } = await pool.query(
-          `SELECT data FROM ${table} ORDER BY (data->>'order')::int ASC NULLS LAST, id ASC`,
-        )
-        res.json(rows.map((r) => r.data))
+        const snap = await coll(table).get()
+        res.json(snap.docs.map((d) => d.data()).sort(byOrderThenSlug))
       } catch (err) {
         next(err)
       }
     },
     replaceAll: async (req, res, next) => {
       if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
-      const client = await pool.connect()
       try {
-        await client.query('BEGIN')
-        await client.query(`DELETE FROM ${table}`)
+        const batch = db.batch()
+        const existing = await coll(table).get()
+        existing.docs.forEach((d) => batch.delete(d.ref))
         let n = 0
         for (const item of req.body) {
           const id = String(item?.id || '').trim() || `${table.slice(0, 4)}-${Date.now()}-${n}`
           n += 1
           const data = { ...item, id, order: Number(item?.order) || n }
-          await client.query(
-            `INSERT INTO ${table} (id, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
-            [id, JSON.stringify(data)],
-          )
+          batch.set(coll(table).doc(id), clean({ ...data, updatedAt: nowIso() }))
         }
-        await client.query('COMMIT')
+        await batch.commit()
+        bustCache()
         res.json({ ok: true, count: req.body.length })
       } catch (err) {
-        await client.query('ROLLBACK')
         next(err)
-      } finally {
-        client.release()
       }
     },
   }
 }
 
 const projectsApi = siteContentRoutes('projects')
-app.get('/api/projects', projectsApi.list)
+app.get('/api/projects', readLimiter, cacheGet, projectsApi.list)
 app.put('/api/projects', projectsApi.replaceAll)
 
 const reelsApi = siteContentRoutes('reels')
-app.get('/api/reels', reelsApi.list)
+app.get('/api/reels', readLimiter, cacheGet, reelsApi.list)
 app.put('/api/reels', reelsApi.replaceAll)
 
 const projectPhotosApi = siteContentRoutes('project_photos')
-app.get('/api/project-photos', projectPhotosApi.list)
+app.get('/api/project-photos', readLimiter, cacheGet, projectPhotosApi.list)
 app.put('/api/project-photos', projectPhotosApi.replaceAll)
 
 const articlesApi = siteContentRoutes('articles')
-app.get('/api/articles', articlesApi.list)
+app.get('/api/articles', readLimiter, cacheGet, articlesApi.list)
 app.put('/api/articles', articlesApi.replaceAll)
 
 // Error handler
@@ -962,7 +1084,7 @@ initDb()
       console.log(`   API key guard   →  ${ADMIN_API_KEY ? 'enabled' : 'disabled'}`)
       console.log(`   Upload limit    →  ${UPLOAD_RATE_LIMIT_MAX}/${UPLOAD_RATE_LIMIT_WINDOW_MS}ms`)
       console.log(`   API limit       →  ${API_RATE_LIMIT_MAX}/${API_RATE_LIMIT_WINDOW_MS}ms`)
-      console.log('   Storage         →  Postgres + Cloudinary\n')
+      console.log('   Storage         →  Firestore + Cloudinary\n')
     })
   })
   .catch((err) => {
