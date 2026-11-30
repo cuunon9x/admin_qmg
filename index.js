@@ -104,6 +104,74 @@ async function initDb() {
     );
   `)
   await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new'`)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reels (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS project_photos (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `)
+  await seedSiteContent()
+}
+
+// Seed projects / reels / project photos from the Facebook content that is
+// currently hardcoded on the website, so the admin starts with the same
+// content the site already shows. Runs only when a table is empty.
+const SEED_PROJECTS = [
+  { id: 'vinfast-minh-quan', title: 'Lắp máy lạnh Funiki 1.5HP tại xưởng sửa chữa VinFast Minh Quân', date: '12/09/2026', reelUrl: 'https://www.facebook.com/reel/28106749032349974', desc: 'Một công trình thực tế được Điện lạnh Quang Minh trực tiếp thi công và lắp đặt. Từ khâu lựa chọn máy đến hoàn thiện, đội ngũ kỹ thuật chú trọng lắp đặt đúng kỹ thuật, gọn gàng và phù hợp với không gian thực tế.', order: 1 },
+  { id: 'may-lanh-am-tran', title: 'Giải pháp máy lạnh âm trần cho showroom, nhà hàng, khách sạn, văn phòng', date: '23/10/2026', reelUrl: 'https://www.facebook.com/reel/2495183597630707', desc: 'Luồng gió phân phối nhiều hướng, mang lại cảm giác dễ chịu. Thiết kế âm trần gọn gàng, tiết kiệm diện tích, giữ không gian kinh doanh thông thoáng và hiện đại.', order: 2 },
+  { id: 'tcl-65-inch', title: 'Giao và lắp đặt TV TCL 65 inch tại nhà khách', date: '24/11/2026', reelUrl: 'https://www.facebook.com/reel/1848614049613393', desc: 'Đội ngũ kỹ thuật cẩn thận trong từng khâu: tư vấn kích thước màn hình phù hợp, vận chuyển an toàn, đến lắp đặt gọn gàng, thẩm mỹ tại nhà khách.', order: 3 },
+  { id: 'thi-cong-lap-dat', title: 'Thi công lắp đặt máy lạnh: từ tư vấn đến hoàn thiện', date: '29/11/2026', reelUrl: 'https://www.facebook.com/reel/1722414412723141', desc: 'Từ tư vấn chọn máy đến thi công lắp đặt, đội ngũ kỹ thuật thực hiện cẩn thận, gọn gàng, giúp máy lạnh sớm đi vào hoạt động.', order: 4 },
+]
+
+const SEED_REELS = [
+  { id: '2325349384888127', title: 'Midea 1.5HP cho phòng trọ, tặng vệ sinh máy 250K', views: '11K lượt xem', reelUrl: 'https://www.facebook.com/reel/2325349384888127', order: 1 },
+  { id: '1386941446298322', title: 'Chốt đơn máy lạnh Midea 2.5HP cho khách', views: '5,8K lượt xem', reelUrl: 'https://www.facebook.com/reel/1386941446298322', order: 2 },
+  { id: '1173648982272391', title: 'Tìm máy lạnh giá tốt: Funiki, Midea, Nagakawa, AUX', views: '419 lượt xem', reelUrl: 'https://www.facebook.com/reel/1173648982272391', order: 3 },
+  { id: '1750330402873184', title: 'Kho máy lạnh Funiki tại cửa hàng', views: '397 lượt xem', reelUrl: 'https://www.facebook.com/reel/1750330402873184', order: 4 },
+  { id: '1536158891573657', title: 'Máy lạnh âm trần LG & Toshiba mới về', views: '321 lượt xem', reelUrl: 'https://www.facebook.com/reel/1536158891573657', order: 5 },
+  { id: '2476349786186368', title: 'Máy lạnh giá tốt cho nhà ở xã hội, phòng trọ', views: '308 lượt xem', reelUrl: 'https://www.facebook.com/reel/2476349786186368', order: 6 },
+  { id: '1609006074017220', title: 'Nhận lắp, sửa, bảo trì & vệ sinh máy lạnh', views: '278 lượt xem', reelUrl: 'https://www.facebook.com/reel/1609006074017220', order: 7 },
+  { id: '2862329284139717', title: 'Ai cần lắp máy lạnh? Liên hệ Quang Minh ngay', views: '238 lượt xem', reelUrl: 'https://www.facebook.com/reel/2862329284139717', order: 8 },
+]
+
+const SEED_PROJECT_PHOTOS = [
+  { id: 'giao-hang-xe-may-1', src: '/projects/giao-hang-xe-may-1.jpg', caption: 'Giao máy tận nơi bằng xe máy', date: '28/11/2026', order: 1 },
+  { id: 'bao-duong-may-lanh', src: '/projects/bao-duong-may-lanh.jpg', caption: 'Bảo dưỡng, vệ sinh máy lạnh định kỳ', date: '26/11/2026', order: 2 },
+  { id: 'kho-hang-junger', src: '/projects/kho-hang-junger.jpg', caption: 'Hàng về kho: máy hút mùi Junger HRJ-701', date: '28/11/2026', order: 3 },
+]
+
+async function seedSiteContent() {
+  const seeds = [
+    ['projects', SEED_PROJECTS],
+    ['reels', SEED_REELS],
+    ['project_photos', SEED_PROJECT_PHOTOS],
+  ]
+  for (const [table, rows] of seeds) {
+    const { rows: existing } = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`)
+    if (existing[0]?.n > 0) continue
+    for (const row of rows) {
+      await pool.query(
+        `INSERT INTO ${table} (id, data, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (id) DO NOTHING`,
+        [row.id, JSON.stringify(row)],
+      )
+    }
+    console.log(`Seeded ${table}: ${rows.length} rows`)
+  }
 }
 
 const app = express()
@@ -743,6 +811,61 @@ app.delete('/api/subcategories/:slug', async (req, res, next) => {
     next(err)
   }
 })
+
+// ── Projects / Reels / Project photos (site content, admin-managed) ──
+// GET returns the whole list as an array, ordered by the `order` field.
+// PUT overwrites the whole list in one transaction (same pattern as products).
+function siteContentRoutes(table) {
+  return {
+    list: async (_req, res, next) => {
+      try {
+        const { rows } = await pool.query(
+          `SELECT data FROM ${table} ORDER BY (data->>'order')::int ASC NULLS LAST, id ASC`,
+        )
+        res.json(rows.map((r) => r.data))
+      } catch (err) {
+        next(err)
+      }
+    },
+    replaceAll: async (req, res, next) => {
+      if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        await client.query(`DELETE FROM ${table}`)
+        let n = 0
+        for (const item of req.body) {
+          const id = String(item?.id || '').trim() || `${table.slice(0, 4)}-${Date.now()}-${n}`
+          n += 1
+          const data = { ...item, id, order: Number(item?.order) || n }
+          await client.query(
+            `INSERT INTO ${table} (id, data, updated_at) VALUES ($1, $2::jsonb, NOW())`,
+            [id, JSON.stringify(data)],
+          )
+        }
+        await client.query('COMMIT')
+        res.json({ ok: true, count: req.body.length })
+      } catch (err) {
+        await client.query('ROLLBACK')
+        next(err)
+      } finally {
+        client.release()
+      }
+    },
+  }
+}
+
+const projectsApi = siteContentRoutes('projects')
+app.get('/api/projects', projectsApi.list)
+app.put('/api/projects', projectsApi.replaceAll)
+
+const reelsApi = siteContentRoutes('reels')
+app.get('/api/reels', reelsApi.list)
+app.put('/api/reels', reelsApi.replaceAll)
+
+const projectPhotosApi = siteContentRoutes('project_photos')
+app.get('/api/project-photos', projectPhotosApi.list)
+app.put('/api/project-photos', projectPhotosApi.replaceAll)
 
 // Error handler
 app.use((err, _req, res, _next) => {
