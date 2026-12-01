@@ -1116,7 +1116,7 @@ app.put('/api/articles', articlesApi.replaceAll)
 // The homepage sale section shows this campaign as a banner frame
 // (image + title + subtitle + CTA). Admin edits it from /admin/sale-banner.
 // GET is public; PUT needs a session (requireAuthForWrites).
-const SALE_BANNER_DEFAULT = { active: false, image: '', title: '', subtitle: '', ctaText: '', ctaLink: '' }
+const SALE_BANNER_DEFAULT = { active: false, image: '', title: '', subtitle: '', ctaText: '', ctaLink: '', theme: 'red' }
 app.get('/api/sale-banner', readLimiter, cacheGet, async (_req, res, next) => {
   try {
     const snap = await coll('sale_banners').doc('current').get()
@@ -1135,6 +1135,10 @@ app.put('/api/sale-banner', async (req, res, next) => {
       subtitle: String(b.subtitle || '').trim(),
       ctaText: String(b.ctaText || '').trim(),
       ctaLink: String(b.ctaLink || '').trim(),
+      // Background theme: keep in sync with SALE_BANNER_THEMES in the
+      // frontend (src/lib/saleBannerThemes.js); unknown values fall back
+      // to red, the original look.
+      theme: ['red', 'blue', 'green', 'dark'].includes(b.theme) ? b.theme : 'red',
       updatedAt: nowIso(),
     })
     await coll('sale_banners').doc('current').set(data, { merge: true })
