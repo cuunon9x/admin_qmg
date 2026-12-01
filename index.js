@@ -628,6 +628,25 @@ app.post('/api/send-email', emailLimiter, requireTurnstile, async (req, res, nex
 })
 
 // ── Public checkout: verify stock + decrement in DB + email ──
+// Shipping policy (mirrors src/lib/shipping.js on the frontend):
+// free delivery inside TP. Hồ Chí Minh; everywhere else the fee follows
+// the carrier and is quoted when the order is confirmed.
+function normProvince(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim()
+}
+const HCMC_ALIASES = new Set([
+  'tp. ho chi minh', 'ho chi minh', 'thanh pho ho chi minh', 'tphcm', 'hcm',
+  'sai gon', 'saigon', 'tp hcm', 'thanh pho hcm',
+])
+function isFreeShipProvince(province) {
+  return HCMC_ALIASES.has(normProvince(province))
+}
+
 app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, next) => {
   const { form, items } = req.body || {}
   if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: 'Expected items array' })
@@ -643,6 +662,10 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
   if (!safeItems.length) return res.status(400).json({ error: 'No valid items' })
 
   const orderId = crypto.randomUUID()
+  // Shipping is computed server-side from the delivery province so the
+  // client cannot claim free shipping.
+  const province = String(form?.province || '').trim()
+  const freeShip = isFreeShipProvince(province)
   try {
     // Atomically verify stock + decrement in a Firestore transaction, then
     // create the order. Business errors carry a statusCode for the handler.
@@ -692,6 +715,14 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
         id: orderId,
         form: form || {},
         items: snapshotItems,
+        shipping: {
+          province,
+          freeShip,
+          fee: null,
+          note: freeShip
+            ? 'Miễn phí vận chuyển khu vực TP. Hồ Chí Minh'
+            : 'Phí vận chuyển theo đơn vị giao hàng, nhân viên sẽ báo lại khi xác nhận đơn',
+        },
       }
       tx.set(coll('orders').doc(orderId), clean({ ...orderData, status: 'new', email_status: 'created', created_at: nowIso() }))
     })
@@ -703,6 +734,7 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
         subject,
         fields: {
           ...(form || {}),
+          shipping: freeShip ? 'Miễn phí (TP. Hồ Chí Minh)' : `Báo sau – phí theo đơn vị giao hàng (tỉnh/thành: ${province || '—'})`,
           order_id: orderId,
           order_items: safeItems.map((l) => `${l.slug}${l.variantId ? ` (${l.variantId})` : ''} x${l.qty}`).join('\n'),
         },
@@ -737,6 +769,7 @@ function orderFromDoc(doc) {
   return {
     id: doc.id,
     data: { id: doc.id, form: f.form || {}, items: Array.isArray(f.items) ? f.items : [] },
+    shipping: f.shipping || null,
     status: f.status || 'new',
     email_status: f.email_status,
     created_at: f.created_at,
