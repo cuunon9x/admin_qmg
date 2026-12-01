@@ -386,6 +386,7 @@ const PUBLIC_GETS = new Set([
   '/api/reels',
   '/api/project-photos',
   '/api/articles',
+  '/api/sale-banner',
   '/api/health',
 ])
 
@@ -1077,6 +1078,39 @@ app.put('/api/project-photos', projectPhotosApi.replaceAll)
 const articlesApi = siteContentRoutes('articles')
 app.get('/api/articles', readLimiter, cacheGet, articlesApi.list)
 app.put('/api/articles', articlesApi.replaceAll)
+
+// ── Sale banner (one campaign doc: sale_banners/current) ─────────────
+// The homepage sale section shows this campaign as a banner frame
+// (image + title + subtitle + CTA). Admin edits it from /admin/sale-banner.
+// GET is public; PUT needs a session (requireAuthForWrites).
+const SALE_BANNER_DEFAULT = { active: false, image: '', title: '', subtitle: '', ctaText: '', ctaLink: '' }
+app.get('/api/sale-banner', readLimiter, cacheGet, async (_req, res, next) => {
+  try {
+    const snap = await coll('sale_banners').doc('current').get()
+    res.json(snap.exists ? { ...SALE_BANNER_DEFAULT, ...snap.data() } : SALE_BANNER_DEFAULT)
+  } catch (err) {
+    next(err)
+  }
+})
+app.put('/api/sale-banner', async (req, res, next) => {
+  try {
+    const b = req.body || {}
+    const data = clean({
+      active: b.active === true,
+      image: String(b.image || '').trim(),
+      title: String(b.title || '').trim(),
+      subtitle: String(b.subtitle || '').trim(),
+      ctaText: String(b.ctaText || '').trim(),
+      ctaLink: String(b.ctaLink || '').trim(),
+      updatedAt: nowIso(),
+    })
+    await coll('sale_banners').doc('current').set(data, { merge: true })
+    bustCache()
+    res.json({ ok: true, ...data })
+  } catch (err) {
+    next(err)
+  }
+})
 
 // Error handler
 app.use((err, _req, res, _next) => {
