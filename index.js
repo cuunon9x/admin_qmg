@@ -120,9 +120,9 @@ const SEED_REELS = [
 ]
 
 const SEED_PROJECT_PHOTOS = [
-  { id: 'giao-hang-xe-may-1', src: '/projects/giao-hang-xe-may-1.jpg', caption: 'Giao máy tận nơi bằng xe máy', date: '28/11/2026', order: 1 },
-  { id: 'bao-duong-may-lanh', src: '/projects/bao-duong-may-lanh.jpg', caption: 'Bảo dưỡng, vệ sinh máy lạnh định kỳ', date: '26/11/2026', order: 2 },
-  { id: 'kho-hang-junger', src: '/projects/kho-hang-junger.jpg', caption: 'Hàng về kho: máy hút mùi Junger HRJ-701', date: '28/11/2026', order: 3 },
+  { id: 'giao-hang-xe-may-1', src: 'https://res.cloudinary.com/dflar7nvn/image/upload/v1796114303/qmg/products/buzduni98vahcccstwap.jpg', caption: 'Giao máy tận nơi bằng xe máy', date: '28/11/2026', order: 1 },
+  { id: 'bao-duong-may-lanh', src: 'https://res.cloudinary.com/dflar7nvn/image/upload/v1796114326/qmg/products/iecbjnu6noaonqoz9t0u.jpg', caption: 'Bảo dưỡng, vệ sinh máy lạnh định kỳ', date: '26/11/2026', order: 2 },
+  { id: 'kho-hang-junger', src: 'https://res.cloudinary.com/dflar7nvn/image/upload/v1796114342/qmg/products/cvhizccrqnwtfnognsxg.jpg', caption: 'Hàng về kho: máy hút mùi Junger HRJ-701', date: '28/11/2026', order: 3 },
 ]
 
 const SEED_ARTICLES = [
