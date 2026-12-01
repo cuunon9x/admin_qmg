@@ -330,13 +330,17 @@ async function requireTurnstile(req, res, next) {
 // so anyone could call the write endpoints. Now mutations (and order reads,
 // which contain customer PII) require a session cookie issued by
 // POST /api/admin/login. Catalog GETs are public (that data is on the site
-// already). The cookie is SameSite=None; Secure because the admin UI runs
-// on dienmayqmg.com while the API is on *.run.app (cross-origin), so the
-// frontend must send credentials: 'include' on admin requests.
-// Sessions live in memory (one Cloud Run instance, max-instances 1).
+// already). The cookie is SameSite=None; Secure; the API runs on
+// api.dienmayqmg.com, a same-site subdomain of the site, so browsers send
+// the cookie even with third-party cookies blocked. The frontend must send
+// credentials: 'include' on admin requests.
+// Sessions live in Firestore (collection 'sessions'), so they survive
+// deploys and new revisions. A session doc id is the random sid; it holds
+// createdAt/expiresAt in ms. Expired docs are deleted lazily on read; a
+// Firestore TTL policy on `expiresAt` can be enabled for cleanup.
 const ADMIN_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const ADMIN_SESSION_COOKIE = 'qmg_admin_session'
-const adminSessions = new Map() // sid -> createdAt ms
+const sessionsColl = () => coll('sessions')
 const ADMIN_SESSION_PASSWORD = process.env.ADMIN_PASSWORD || ADMIN_API_KEY || ''
 if (!process.env.ADMIN_PASSWORD) {
   console.warn('[admin-auth] ADMIN_PASSWORD is not set - session password falls back to ADMIN_API_KEY')
@@ -355,16 +359,21 @@ function sessionIdFromReq(req) {
   return ''
 }
 
-function isValidSession(req) {
+async function isValidSession(req) {
   const sid = sessionIdFromReq(req)
   if (!sid) return false
-  const createdAt = adminSessions.get(sid)
-  if (!createdAt) return false
-  if (Date.now() - createdAt > ADMIN_SESSION_TTL_MS) {
-    adminSessions.delete(sid)
+  try {
+    const snap = await sessionsColl().doc(sid).get()
+    if (!snap.exists) return false
+    const createdAt = Number(snap.data()?.createdAt) || 0
+    if (Date.now() - createdAt > ADMIN_SESSION_TTL_MS) {
+      await sessionsColl().doc(sid).delete().catch(() => {})
+      return false
+    }
+    return true
+  } catch {
     return false
   }
-  return true
 }
 
 // Public catalog GETs (data already on the public site). Order reads are
@@ -380,7 +389,7 @@ const PUBLIC_GETS = new Set([
   '/api/health',
 ])
 
-function requireAuthForWrites(req, res, next) {
+async function requireAuthForWrites(req, res, next) {
   if (
     req.originalUrl.startsWith('/api/admin/login') ||
     req.originalUrl.startsWith('/api/admin/logout') ||
@@ -392,7 +401,7 @@ function requireAuthForWrites(req, res, next) {
     const path = req.originalUrl.split('?')[0]
     if (PUBLIC_GETS.has(path)) return next()
   }
-  if (isValidSession(req)) return next()
+  if (await isValidSession(req)) return next()
   return res.status(401).json({ error: 'Unauthorized' })
 }
 
@@ -571,19 +580,18 @@ app.use('/api', apiLimiter)
 app.use('/api', requireAuthForWrites)
 
 // ── Admin session login ──
-app.post('/api/admin/login', loginLimiter, (req, res) => {
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
   const password = String(req.body?.password || '')
   const ha = hashSecret(password)
   const hb = hashSecret(ADMIN_SESSION_PASSWORD)
   const ok = ADMIN_SESSION_PASSWORD !== '' && ha.length === hb.length && crypto.timingSafeEqual(ha, hb)
   if (!ok) return res.status(401).json({ error: 'Invalid password' })
   const sid = crypto.randomBytes(32).toString('hex')
-  adminSessions.set(sid, Date.now())
-  if (adminSessions.size > 1000) {
-    const now = Date.now()
-    for (const [id, ts] of adminSessions) {
-      if (now - ts > ADMIN_SESSION_TTL_MS) adminSessions.delete(id)
-    }
+  try {
+    await sessionsColl().doc(sid).set({ createdAt: Date.now(), expiresAt: Date.now() + ADMIN_SESSION_TTL_MS })
+  } catch (e) {
+    console.error('[admin-auth] failed to store session', e?.message || e)
+    return res.status(500).json({ error: 'Login failed - try again' })
   }
   res.cookie('qmg_admin_session', sid, {
     httpOnly: true,
@@ -595,15 +603,15 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
   res.json({ ok: true })
 })
 
-app.post('/api/admin/logout', (req, res) => {
+app.post('/api/admin/logout', async (req, res) => {
   const sid = sessionIdFromReq(req)
-  if (sid) adminSessions.delete(sid)
+  if (sid) await sessionsColl().doc(sid).delete().catch(() => {})
   res.clearCookie('qmg_admin_session', { httpOnly: true, secure: true, sameSite: 'none', path: '/' })
   res.json({ ok: true })
 })
 
-app.get('/api/admin/session', (req, res) => {
-  res.json({ authenticated: isValidSession(req) })
+app.get('/api/admin/session', async (req, res) => {
+  res.json({ authenticated: await isValidSession(req) })
 })
 
 // ── Public send email (Resend) ─────────────────────────────
