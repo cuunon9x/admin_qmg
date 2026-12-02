@@ -416,6 +416,45 @@ const loginLimiter = rateLimit({
   message: { error: 'Too many login attempts, please try again later.' },
 })
 
+// ── Admin login lockout: 5 wrong passwords from one IP → 15-minute block ──
+// (security hardening, 12/2026 — the 5/min rate limit alone still allows
+// 300 guesses/hour/IP; the lockout caps it at 5 per 15 minutes. Per-IP, not
+// per-account, so an attacker cannot lock the admin out by guessing wrong.
+// In-memory: single instance (max-instances 1), so a redeploy clears it.)
+const LOGIN_LOCKOUT_MAX_FAILS = 5
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000
+const loginFailures = new Map() // ip → { count, firstFailAt, lockedUntil }
+
+function clientIp(req) {
+  return req.headers['x-forwarded-for']?.toString().split(',')[0].trim() || req.ip || ''
+}
+
+function loginLockout(req, res, next) {
+  const rec = loginFailures.get(clientIp(req))
+  if (rec?.lockedUntil && Date.now() < rec.lockedUntil) {
+    const mins = Math.ceil((rec.lockedUntil - Date.now()) / 60000)
+    return res.status(429).json({ error: `Too many failed login attempts, please try again in ${mins} minute(s).` })
+  }
+  next()
+}
+
+function recordLoginFailure(ip) {
+  const now = Date.now()
+  const prev = loginFailures.get(ip)
+  const count = (prev?.count || 0) + 1
+  if (count >= LOGIN_LOCKOUT_MAX_FAILS) {
+    loginFailures.set(ip, { count: 0, firstFailAt: now, lockedUntil: now + LOGIN_LOCKOUT_MS })
+  } else {
+    loginFailures.set(ip, { count, firstFailAt: prev?.firstFailAt || now, lockedUntil: 0 })
+  }
+  // Keep the map bounded: drop stale entries once it grows.
+  if (loginFailures.size > 500) {
+    for (const [key, rec] of loginFailures) {
+      if ((!rec.lockedUntil || rec.lockedUntil < now) && now - rec.firstFailAt > 60 * 60 * 1000) loginFailures.delete(key)
+    }
+  }
+}
+
 function getVariantStock(v) {
   const n = Number(v?.stock)
   if (!Number.isFinite(n)) return null
@@ -575,12 +614,16 @@ app.use('/api', apiLimiter)
 app.use('/api', requireAuthForWrites)
 
 // ── Admin session login ──
-app.post('/api/admin/login', loginLimiter, async (req, res) => {
+app.post('/api/admin/login', loginLimiter, loginLockout, requireTurnstile, async (req, res) => {
   const password = String(req.body?.password || '')
   const ha = hashSecret(password)
   const hb = hashSecret(ADMIN_SESSION_PASSWORD)
   const ok = ADMIN_SESSION_PASSWORD !== '' && ha.length === hb.length && crypto.timingSafeEqual(ha, hb)
-  if (!ok) return res.status(401).json({ error: 'Invalid password' })
+  if (!ok) {
+    recordLoginFailure(clientIp(req))
+    return res.status(401).json({ error: 'Invalid password' })
+  }
+  loginFailures.delete(clientIp(req))
   const sid = crypto.randomBytes(32).toString('hex')
   try {
     await sessionsColl().doc(sid).set({ createdAt: Date.now(), expiresAt: Date.now() + ADMIN_SESSION_TTL_MS })
