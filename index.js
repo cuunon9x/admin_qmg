@@ -460,14 +460,10 @@ function applyStockDecrement(productData, line) {
   if (!line?.variantId) return { ok: true, product: next } // no variant chosen → don't manage stock
   const idx = variants.findIndex((v) => v?.id === line.variantId)
   if (idx === -1) return { ok: false, code: 'VARIANT_NOT_FOUND', message: 'Variant not found' }
-  const stock = getVariantStock(variants[idx])
-  if (stock === null) return { ok: true, product: next } // stock not managed
-  const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
-  if (stock < qty) return { ok: false, code: 'OUT_OF_STOCK', message: 'Out of stock', stock }
-  const updatedVariant = { ...variants[idx], stock: stock - qty }
-  const updatedVariants = variants.slice()
-  updatedVariants[idx] = updatedVariant
-  return { ok: true, product: { ...next, variants: updatedVariants } }
+  // TẠM TẮT TỒN KHO (12/2026): không kiểm tra và không trừ tồn kho nữa —
+  // sản phẩm lên web luôn có hàng. Số tồn kho cũ trong Firestore được giữ
+  // nguyên (không trừ), để sau này bật lại chỉ cần bỏ đoạn bypass này.
+  return { ok: true, product: next }
 }
 
 function applyStockRestore(productData, line) {
@@ -476,13 +472,9 @@ function applyStockRestore(productData, line) {
   if (!line?.variantId) return { ok: true, product: next }
   const idx = variants.findIndex((v) => v?.id === line.variantId)
   if (idx === -1) return { ok: true, product: next }
-  const stock = getVariantStock(variants[idx])
-  if (stock === null) return { ok: true, product: next }
-  const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
-  const updatedVariant = { ...variants[idx], stock: stock + qty }
-  const updatedVariants = variants.slice()
-  updatedVariants[idx] = updatedVariant
-  return { ok: true, product: { ...next, variants: updatedVariants } }
+  // TẠM TẮT TỒN KHO (12/2026): checkout không trừ tồn kho nữa nên hủy đơn
+  // cũng không hoàn tồn kho. Xem applyStockDecrement.
+  return { ok: true, product: next }
 }
 
 // ── Image upload ──────────────────────────────────────────────
@@ -627,7 +619,8 @@ app.post('/api/send-email', emailLimiter, requireTurnstile, async (req, res, nex
   }
 })
 
-// ── Public checkout: verify stock + decrement in DB + email ──
+// ── Public checkout: create the order + email ──
+// (TẠM TẮT TỒN KHO 12/2026: checkout không kiểm tra/trừ tồn kho nữa.)
 // Shipping policy (mirrors src/lib/shipping.js on the frontend):
 // free delivery inside TP. Hồ Chí Minh; everywhere else the fee follows
 // the carrier and is quoted when the order is confirmed.
@@ -667,8 +660,8 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
   const province = String(form?.province || '').trim()
   const freeShip = isFreeShipProvince(province)
   try {
-    // Atomically verify stock + decrement in a Firestore transaction, then
-    // create the order. Business errors carry a statusCode for the handler.
+    // Atomically create the order in a Firestore transaction. Business
+    // errors carry a statusCode for the handler.
     await db.runTransaction(async (tx) => {
       const updatedProducts = new Map()
       for (const line of safeItems) {
@@ -743,7 +736,7 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
     } catch (err) {
       await coll('orders').doc(orderId).update({ email_status: 'email_failed' })
       bustCache()
-      return res.status(502).json({ error: 'EMAIL_FAILED', message: 'Đã giữ tồn kho nhưng gửi email thất bại', orderId })
+      return res.status(502).json({ error: 'EMAIL_FAILED', message: 'Đã tạo đơn nhưng gửi email thất bại', orderId })
     }
 
     bustCache()
@@ -751,8 +744,10 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
   } catch (err) {
     if (err.statusCode) {
       return res.status(err.statusCode).json({
-        error: err.statusCode === 409 ? (err.message || 'OUT_OF_STOCK') : err.message,
-        message: err.statusCode === 409 ? 'Sản phẩm/biến thể không đủ tồn kho' : err.message,
+        error: err.statusCode === 409 ? (err.message || 'VARIANT_NOT_FOUND') : err.message,
+        // TẠM TẮT TỒN KHO (12/2026): lỗi 409 giờ chỉ còn là VARIANT_NOT_FOUND
+        // (loại sản phẩm đã bị xóa/đổi sau khi khách mở trang).
+        message: err.statusCode === 409 ? 'Loại sản phẩm đã chọn không còn tồn tại, vui lòng chọn lại.' : err.message,
         slug: err.slug,
         variantId: err.variantId,
         stock: err.stock ?? null,
@@ -810,7 +805,7 @@ app.get('/api/orders/:id', readLimiter, cacheGet, async (req, res, next) => {
   }
 })
 
-// PATCH order status; cancelling restores stock, moving out of cancelled does not re-decrement
+// PATCH order status (TẠM TẮT TỒN KHO 12/2026: hủy đơn không hoàn tồn kho nữa)
 app.patch('/api/orders/:id', async (req, res, next) => {
   const status = String(req.body?.status || '').trim()
   if (!ORDER_STATUSES.includes(status)) return res.status(400).json({ error: 'Invalid status' })
