@@ -31,7 +31,9 @@ function loadEnvFile(filePath) {
 loadEnvFile(path.join(__dirname, '.env'))
 
 const PORT = Number(process.env.PORT || 3001)
-const CORS_ORIGIN = process.env.CORS_ORIGIN || '*'
+// Fail-closed default: if CORS_ORIGIN is ever unset, only the shop domain
+// may call the API (security hardening, 12/2026 — never default to '*').
+const CORS_ORIGIN = process.env.CORS_ORIGIN || 'https://dienmayqmg.com'
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || ''
 const CLOUDINARY_URL = process.env.CLOUDINARY_URL
 const CLOUDINARY_VIDEO_FOLDER = process.env.CLOUDINARY_VIDEO_FOLDER || 'qmg/videos'
@@ -1144,10 +1146,11 @@ app.put('/api/sale-banner', async (req, res, next) => {
   }
 })
 
-// Error handler
+// Error handler — never leak internal error details to clients; the real
+// error is logged server-side above (security hardening, 12/2026).
 app.use((err, _req, res, _next) => {
   console.error(err)
-  res.status(500).json({ error: err.message || 'Server error' })
+  res.status(500).json({ error: 'Server error' })
 })
 
 initDb()
