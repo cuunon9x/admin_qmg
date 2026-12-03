@@ -1054,8 +1054,12 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
 // cacheGet on purpose, see the tracking note above). Returns ALL docs,
 // including deactivated ones (the admin list must show them to restore them).
 const AUDIT_COLLECTIONS = new Set(['products', 'categories', 'subcategories', 'projects', 'reels', 'project_photos', 'articles'])
+// The public API names this collection 'project-photos' (hyphen); Firestore
+// stores it as 'project_photos' (underscore). Accept both (12/2026: the
+// frontend sent the hyphenated name and got 404 'Unknown collection').
+const AUDIT_ALIASES = { 'project-photos': 'project_photos' }
 app.get('/api/admin/audit/:collection', readLimiter, async (req, res, next) => {
-  const table = String(req.params.collection || '')
+  const table = AUDIT_ALIASES[String(req.params.collection || '')] || String(req.params.collection || '')
   if (!AUDIT_COLLECTIONS.has(table)) return res.status(404).json({ error: 'Unknown collection' })
   try {
     const snap = await coll(table).get()
