@@ -894,11 +894,57 @@ app.patch('/api/orders/:id', async (req, res, next) => {
   }
 })
 
+// ── Product audit tracking (12/2026) ──
+// One admin account is shared by several machines, so each product records
+// WHICH machine (IP) created/edited it and WHEN — that is also what powers
+// the admin "Mới nhất" sort. Rules:
+// - Server is authoritative: client-supplied tracking fields are ignored.
+// - createdAt/createdByIp are set once, on first sight of a new id, and
+//   never changed afterwards. Products created BEFORE this shipped have no
+//   creation record (there is no reliable source: the bulk PUT deletes and
+//   re-creates every doc, so Firestore createTime is just the last save) —
+//   they keep createdAt null ("unknown") and sort as oldest, with id order
+//   as the tie-break (ids were assigned sequentially, so id order IS
+//   roughly creation order).
+// - updatedAt/updatedByIp change only when a product's CONTENT actually
+//   changed (deep diff vs the stored doc). A bulk PUT rewrites every
+//   product on each single-product save, so without the diff every product
+//   would look "just edited by this IP".
+// - IPs are admin-only: the public GET strips them (see stripProductIps);
+//   the full record is served only by /api/admin/products-audit, which
+//   requires a session and is never cached (a cached audit response could
+//   leak to an anonymous request for the same URL).
+function stripProductIps(p) {
+  if (!p || typeof p !== 'object') return p
+  const { createdByIp: _c, updatedByIp: _u, ...rest } = p
+  return rest
+}
+
+function stripTracking(p) {
+  if (!p || typeof p !== 'object') return p
+  const { createdAt: _a, createdByIp: _b, updatedAt: _c, updatedByIp: _d, ...rest } = p
+  return rest
+}
+
+function deepEqual(a, b) {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false
+    return a.every((v, i) => deepEqual(v, b[i]))
+  }
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]))
+}
+
 // GET products (optionally paginated/search by query params)
 app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const snap = await coll('products').get()
-    const products = snap.docs.map((d) => d.data()).sort(byIdAsc)
+    const products = snap.docs.map((d) => stripProductIps(d.data())).sort(byIdAsc)
 
     const page = Number(req.query.page || 1)
     const pageSize = Number(req.query.pageSize || 20)
@@ -949,19 +995,57 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   }
 })
 
+// GET products WITH audit tracking (admin only — requires a session, NOT
+// a public GET, so requireAuthForWrites rejects anonymous requests; no
+// cacheGet on purpose, see the tracking note above).
+app.get('/api/admin/products-audit', readLimiter, async (req, res, next) => {
+  try {
+    const snap = await coll('products').get()
+    res.json(snap.docs.map((d) => d.data()).sort(byIdAsc))
+  } catch (err) {
+    next(err)
+  }
+})
+
 // PUT overwrite all products (admin saves)
 app.put('/api/products', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
   try {
+    const ip = clientIp(req) || null
+    const now = nowIso()
     const batch = db.batch()
     const existing = await coll('products').get()
+    const prevById = new Map()
+    for (const d of existing.docs) {
+      const data = d.data()
+      if (data && Number(data.id)) prevById.set(Number(data.id), data)
+    }
     existing.docs.forEach((d) => batch.delete(d.ref))
     let nextId = 1
     for (const item of req.body) {
       const productId = Number(item?.id) || nextId
       nextId = Math.max(nextId, productId + 1)
-      const productData = { ...item, id: productId }
-      batch.set(coll('products').doc(String(productId)), clean({ ...productData, updatedAt: nowIso() }))
+      const prev = prevById.get(productId)
+      // Server-side tracking (client-supplied tracking fields are ignored):
+      // new id → stamp all four; existing id → keep creation, stamp the
+      // edit only when the content actually changed (see note above).
+      let createdAt = null
+      let createdByIp = null
+      let updatedAt = now
+      let updatedByIp = ip
+      if (prev) {
+        createdAt = prev.createdAt || null
+        createdByIp = prev.createdByIp || null
+        if (deepEqual(stripTracking(item), stripTracking(prev))) {
+          updatedAt = prev.updatedAt || now
+          updatedByIp = prev.updatedByIp || null
+        }
+      } else {
+        createdAt = now
+        createdByIp = ip
+      }
+      const productData = { ...item, id: productId, createdAt, createdByIp, updatedAt, updatedByIp }
+      batch.set(coll('products').doc(String(productId)), clean(productData))
     }
     await batch.commit()
     bustCache()
