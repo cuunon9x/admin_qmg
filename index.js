@@ -719,7 +719,17 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
             err.statusCode = 400
             throw err
           }
+          // Soft delete (12/2026): a deactivated product must not be
+          // orderable anymore (the shop hides it, but a stale cart or a
+          // direct API call could still try).
+          if (entry.data?.deactivated) {
+            const err = new Error(`Sản phẩm này hiện không còn bán: ${line.slug}`)
+            err.statusCode = 400
+            throw err
+          }
+          entry = { ...entry, changed: false }
         }
+        const origData = entry.data
         const applied = applyStockDecrement(entry.data, line)
         if (!applied.ok) {
           const err = new Error(applied.code || 'OUT_OF_STOCK')
@@ -729,12 +739,17 @@ app.post('/api/checkout', checkoutLimiter, requireTurnstile, async (req, res, ne
           err.variantId = line.variantId
           throw err
         }
+        if (!deepEqual(stripTracking(applied.product), stripTracking(origData))) entry.changed = true
         entry = { ...entry, data: applied.product }
         updatedProducts.set(key, entry)
       }
 
+      // Write the product back ONLY when its content actually changed
+      // (a real stock decrement). With stock off, the old code rewrote
+      // every ordered product with a fresh updatedAt on each order, which
+      // would now pollute the audit trail (an order is not an edit).
       for (const entry of updatedProducts.values()) {
-        tx.set(entry.ref, clean({ ...entry.data, updatedAt: nowIso() }))
+        if (entry.changed) tx.set(entry.ref, clean({ ...entry.data, updatedAt: nowIso() }))
       }
 
       // Snapshot name / variant label / unit price at order time (from the loaded product rows)
@@ -894,30 +909,42 @@ app.patch('/api/orders/:id', async (req, res, next) => {
   }
 })
 
-// ── Product audit tracking (12/2026) ──
-// One admin account is shared by several machines, so each product records
+// ── Audit tracking for ALL admin-managed collections (12/2026) ──
+// One admin account is shared by several machines, so every item records
 // WHICH machine (IP) created/edited it and WHEN — that is also what powers
-// the admin "Mới nhất" sort. Rules:
+// the "Mới nhất" sorts. Rules (same for products, categories,
+// subcategories, projects, reels, project photos, articles, sale banner):
 // - Server is authoritative: client-supplied tracking fields are ignored.
-// - createdAt/createdByIp are set once, on first sight of a new id, and
-//   never changed afterwards. Products created BEFORE this shipped have no
-//   creation record (there is no reliable source: the bulk PUT deletes and
-//   re-creates every doc, so Firestore createTime is just the last save) —
-//   they keep createdAt null ("unknown") and sort as oldest, with id order
-//   as the tie-break (ids were assigned sequentially, so id order IS
-//   roughly creation order).
-// - updatedAt/updatedByIp change only when a product's CONTENT actually
-//   changed (deep diff vs the stored doc). A bulk PUT rewrites every
-//   product on each single-product save, so without the diff every product
-//   would look "just edited by this IP".
-// - IPs are admin-only: the public GET strips them (see stripProductIps);
-//   the full record is served only by /api/admin/products-audit, which
+// - createdAt/createdByIp are set once, on first sight of a new key, and
+//   never changed afterwards. Items created BEFORE tracking shipped have no
+//   creation record (there is no reliable source: the bulk PUTs used to
+//   delete and re-create every doc, so Firestore createTime is just the
+//   last save) — they keep createdAt null ("unknown") and sort as oldest,
+//   with id/key order as the tie-break.
+// - updatedAt/updatedByIp change only when an item's CONTENT actually
+//   changed (deep diff vs the stored doc). A bulk PUT rewrites every item
+//   on each single-item save, so without the diff every item would look
+//   "just edited by this IP".
+// - IPs are admin-only: public GETs strip them (see stripAuditIps);
+//   the full record is served only by /api/admin/audit/:collection, which
 //   requires a session and is never cached (a cached audit response could
 //   leak to an anonymous request for the same URL).
-function stripProductIps(p) {
+// - SOFT DELETE (12/2026): nothing is ever hard-deleted anymore. Bulk
+//   PUTs are upserts (items missing from the payload are kept, not
+//   deleted); "deleting" an item sets deactivated=true, and the public
+//   GETs hide deactivated items while the admin list keeps showing them
+//   (dimmed, with a restore button).
+function stripAuditIps(p) {
   if (!p || typeof p !== 'object') return p
   const { createdByIp: _c, updatedByIp: _u, ...rest } = p
   return rest
+}
+
+// Public view of a collection: deactivated items hidden from the
+// storefront, admin IPs stripped (createdAt/updatedAt stay public — the
+// storefront "Mới nhất" sort needs createdAt).
+function publicDocs(docs) {
+  return docs.filter((d) => !d?.deactivated).map((d) => stripAuditIps(d))
 }
 
 function stripTracking(p) {
@@ -940,11 +967,38 @@ function deepEqual(a, b) {
   return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]))
 }
 
+// Stamp audit fields onto a list of items (server-side, upsert semantics).
+// prevByKey maps each item's key to its stored doc; keyFn extracts the key.
+// New key → all four fields stamped now + client IP; existing key →
+// creation kept, edit stamped only on real content change (see note above).
+function stampItems(items, prevByKey, keyFn, ip, now) {
+  return items.map((item) => {
+    const key = keyFn(item)
+    const prev = key != null ? prevByKey.get(key) : undefined
+    let createdAt = null
+    let createdByIp = null
+    let updatedAt = now
+    let updatedByIp = ip
+    if (prev) {
+      createdAt = prev.createdAt || null
+      createdByIp = prev.createdByIp || null
+      if (deepEqual(stripTracking(item), stripTracking(prev))) {
+        updatedAt = prev.updatedAt || now
+        updatedByIp = prev.updatedByIp || null
+      }
+    } else {
+      createdAt = now
+      createdByIp = ip
+    }
+    return { ...item, createdAt, createdByIp, updatedAt, updatedByIp }
+  })
+}
+
 // GET products (optionally paginated/search by query params)
 app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const snap = await coll('products').get()
-    const products = snap.docs.map((d) => stripProductIps(d.data())).sort(byIdAsc)
+    const products = publicDocs(snap.docs.map((d) => d.data())).sort(byIdAsc)
 
     const page = Number(req.query.page || 1)
     const pageSize = Number(req.query.pageSize || 20)
@@ -995,19 +1049,26 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   }
 })
 
-// GET products WITH audit tracking (admin only — requires a session, NOT
-// a public GET, so requireAuthForWrites rejects anonymous requests; no
-// cacheGet on purpose, see the tracking note above).
-app.get('/api/admin/products-audit', readLimiter, async (req, res, next) => {
+// GET one collection WITH audit tracking (admin only — requires a session,
+// NOT a public GET, so requireAuthForWrites rejects anonymous requests; no
+// cacheGet on purpose, see the tracking note above). Returns ALL docs,
+// including deactivated ones (the admin list must show them to restore them).
+const AUDIT_COLLECTIONS = new Set(['products', 'categories', 'subcategories', 'projects', 'reels', 'project_photos', 'articles'])
+app.get('/api/admin/audit/:collection', readLimiter, async (req, res, next) => {
+  const table = String(req.params.collection || '')
+  if (!AUDIT_COLLECTIONS.has(table)) return res.status(404).json({ error: 'Unknown collection' })
   try {
-    const snap = await coll('products').get()
-    res.json(snap.docs.map((d) => d.data()).sort(byIdAsc))
+    const snap = await coll(table).get()
+    const docs = snap.docs.map((d) => d.data())
+    res.json(table === 'products' ? docs.sort(byIdAsc) : docs.sort(byOrderThenSlug))
   } catch (err) {
     next(err)
   }
 })
 
-// PUT overwrite all products (admin saves)
+// PUT overwrite all products (admin saves) — UPSERT, not replace: items
+// missing from the payload are kept (soft delete — nothing is ever
+// hard-deleted via PUT anymore; "deleting" sets deactivated=true).
 app.put('/api/products', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
   try {
@@ -1020,36 +1081,19 @@ app.put('/api/products', async (req, res, next) => {
       const data = d.data()
       if (data && Number(data.id)) prevById.set(Number(data.id), data)
     }
-    existing.docs.forEach((d) => batch.delete(d.ref))
     let nextId = 1
-    for (const item of req.body) {
+    const normalized = req.body.map((item) => {
       const productId = Number(item?.id) || nextId
       nextId = Math.max(nextId, productId + 1)
-      const prev = prevById.get(productId)
-      // Server-side tracking (client-supplied tracking fields are ignored):
-      // new id → stamp all four; existing id → keep creation, stamp the
-      // edit only when the content actually changed (see note above).
-      let createdAt = null
-      let createdByIp = null
-      let updatedAt = now
-      let updatedByIp = ip
-      if (prev) {
-        createdAt = prev.createdAt || null
-        createdByIp = prev.createdByIp || null
-        if (deepEqual(stripTracking(item), stripTracking(prev))) {
-          updatedAt = prev.updatedAt || now
-          updatedByIp = prev.updatedByIp || null
-        }
-      } else {
-        createdAt = now
-        createdByIp = ip
-      }
-      const productData = { ...item, id: productId, createdAt, createdByIp, updatedAt, updatedByIp }
-      batch.set(coll('products').doc(String(productId)), clean(productData))
+      return { ...item, id: productId }
+    })
+    const stamped = stampItems(normalized, prevById, (p) => Number(p.id) || null, ip, now)
+    for (const productData of stamped) {
+      batch.set(coll('products').doc(String(productData.id)), clean(productData))
     }
     await batch.commit()
     bustCache()
-    res.json({ ok: true, count: req.body.length })
+    res.json({ ok: true, count: stamped.length })
   } catch (err) {
     next(err)
   }
@@ -1081,27 +1125,34 @@ app.post('/api/upload-video', uploadRateLimit, uploadVideo.single('video'), asyn
 app.get('/api/categories', readLimiter, cacheGet, async (_req, res, next) => {
   try {
     const snap = await coll('categories').get()
-    res.json(snap.docs.map((d) => d.data()).sort(byOrderThenSlug))
+    res.json(publicDocs(snap.docs.map((d) => d.data())).sort(byOrderThenSlug))
   } catch (err) {
     next(err)
   }
 })
 
-// PUT overwrite all categories
+// PUT overwrite all categories — UPSERT (see products PUT: soft delete,
+// items missing from the payload are kept, audit fields stamped server-side).
 app.put('/api/categories', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
   try {
+    const ip = clientIp(req) || null
+    const now = nowIso()
     const batch = db.batch()
     const existing = await coll('categories').get()
-    existing.docs.forEach((d) => batch.delete(d.ref))
-    for (const item of req.body) {
-      const slug = String(item?.slug || '').trim()
-      if (!slug) continue
-      batch.set(coll('categories').doc(slug), clean({ ...item, updatedAt: nowIso() }))
+    const prevByKey = new Map()
+    for (const d of existing.docs) {
+      const data = d.data()
+      if (data?.slug) prevByKey.set(String(data.slug), data)
     }
+    const normalized = req.body
+      .filter((item) => String(item?.slug || '').trim())
+      .map((item) => ({ ...item, slug: String(item.slug).trim() }))
+    const stamped = stampItems(normalized, prevByKey, (c) => String(c.slug), ip, now)
+    for (const data of stamped) batch.set(coll('categories').doc(data.slug), clean(data))
     await batch.commit()
     bustCache()
-    res.json({ ok: true, count: req.body.length })
+    res.json({ ok: true, count: stamped.length })
   } catch (err) {
     next(err)
   }
@@ -1112,7 +1163,7 @@ app.get('/api/subcategories', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const parentSlug = String(req.query.parentSlug || '').trim()
     const snap = await coll('subcategories').get()
-    let items = snap.docs.map((d) => d.data())
+    let items = publicDocs(snap.docs.map((d) => d.data()))
     if (parentSlug) items = items.filter((i) => i?.parentSlug === parentSlug)
     res.json(items.sort(byOrderThenSlug))
   } catch (err) {
@@ -1120,79 +1171,108 @@ app.get('/api/subcategories', readLimiter, cacheGet, async (req, res, next) => {
   }
 })
 
-// PUT overwrite all subcategories
+// PUT overwrite all subcategories — UPSERT (see products PUT: soft delete,
+// items missing from the payload are kept, audit fields stamped server-side).
 app.put('/api/subcategories', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
   try {
+    const ip = clientIp(req) || null
+    const now = nowIso()
     const batch = db.batch()
     const existing = await coll('subcategories').get()
-    existing.docs.forEach((d) => batch.delete(d.ref))
-    for (const item of req.body) {
-      const slug = String(item?.slug || '').trim()
-      if (!slug) continue
-      batch.set(coll('subcategories').doc(slug), clean({ ...item, updatedAt: nowIso() }))
+    const prevByKey = new Map()
+    for (const d of existing.docs) {
+      const data = d.data()
+      if (data?.slug) prevByKey.set(String(data.slug), data)
     }
+    const normalized = req.body
+      .filter((item) => String(item?.slug || '').trim())
+      .map((item) => ({ ...item, slug: String(item.slug).trim() }))
+    const stamped = stampItems(normalized, prevByKey, (s) => String(s.slug), ip, now)
+    for (const data of stamped) batch.set(coll('subcategories').doc(data.slug), clean(data))
     await batch.commit()
     bustCache()
-    res.json({ ok: true, count: req.body.length })
+    res.json({ ok: true, count: stamped.length })
   } catch (err) {
     next(err)
   }
 })
 
-// POST single subcategory upsert
+// POST single subcategory upsert — returns the stamped doc (the admin form
+// appends the response to its list, so it must be the full item).
 app.post('/api/subcategories', async (req, res, next) => {
   const slug = String(req.body?.slug || '').trim()
   if (!slug) return res.status(400).json({ error: 'slug required' })
 
   try {
-    await coll('subcategories').doc(slug).set(clean({ ...req.body, updatedAt: nowIso() }))
+    const ip = clientIp(req) || null
+    const now = nowIso()
+    const prevSnap = await coll('subcategories').doc(slug).get()
+    const prevByKey = new Map(prevSnap.exists ? [[slug, prevSnap.data()]] : [])
+    const [stamped] = stampItems([{ ...req.body, slug }], prevByKey, (s) => String(s.slug), ip, now)
+    await coll('subcategories').doc(slug).set(clean(stamped))
     bustCache()
-    res.json({ ok: true, slug })
+    res.json(clean(stamped))
   } catch (err) {
     next(err)
   }
 })
 
-// PUT single subcategory upsert (used by admin edit form)
+// PUT single subcategory upsert (used by admin edit form) — returns the
+// stamped doc. A rename moves the item: the new doc inherits the old doc's
+// creation record (the old doc is deleted only in this rename case — the
+// item itself survives under the new slug).
 app.put('/api/subcategories/:slug', async (req, res, next) => {
   const slug = String(req.params.slug || '').trim()
   const newSlug = String(req.body?.slug || '').trim()
   if (!slug || !newSlug) return res.status(400).json({ error: 'slug required' })
   try {
+    const ip = clientIp(req) || null
+    const now = nowIso()
+    const prevSnap = await coll('subcategories').doc(slug).get()
+    const prevByKey = new Map(prevSnap.exists ? [[newSlug, prevSnap.data()]] : [])
+    const [stamped] = stampItems([{ ...req.body, slug: newSlug }], prevByKey, (s) => String(s.slug), ip, now)
     const batch = db.batch()
     if (newSlug !== slug) batch.delete(coll('subcategories').doc(slug))
-    batch.set(coll('subcategories').doc(newSlug), clean({ ...req.body, updatedAt: nowIso() }))
+    batch.set(coll('subcategories').doc(newSlug), clean(stamped))
     await batch.commit()
     bustCache()
-    res.json(req.body)
+    res.json(clean(stamped))
   } catch (err) {
     next(err)
   }
 })
 
-// DELETE single subcategory
+// DELETE single subcategory — SOFT delete (12/2026): never hard-deletes.
+// Sets deactivated=true (restorable via PUT with deactivated:false); the
+// item stays in Firestore and in the admin list, hidden from the shop.
 app.delete('/api/subcategories/:slug', async (req, res, next) => {
   const slug = String(req.params.slug || '').trim()
   if (!slug) return res.status(400).json({ error: 'slug required' })
   try {
-    await coll('subcategories').doc(slug).delete()
+    const ip = clientIp(req) || null
+    const ref = coll('subcategories').doc(slug)
+    const snap = await ref.get()
+    if (!snap.exists) return res.status(404).json({ error: 'Not found' })
+    await ref.set(clean({ ...snap.data(), deactivated: true, updatedAt: nowIso(), updatedByIp: ip }))
     bustCache()
-    res.json({ ok: true, slug })
+    res.json({ ok: true, slug, deactivated: true })
   } catch (err) {
     next(err)
   }
 })
 
-// ── Projects / Reels / Project photos (site content, admin-managed) ──
+// ── Projects / Reels / Project photos / Articles (site content, admin-managed) ──
 // GET returns the whole list as an array, ordered by the `order` field.
-// PUT overwrites the whole list in one transaction (same pattern as products).
+// PUT upserts the list in one transaction (soft delete — see the tracking
+// note above; items missing from the payload are kept, audit fields are
+// stamped server-side).
 function siteContentRoutes(table) {
   return {
     list: async (_req, res, next) => {
       try {
         const snap = await coll(table).get()
-        res.json(snap.docs.map((d) => d.data()).sort(byOrderThenSlug))
+        res.json(publicDocs(snap.docs.map((d) => d.data())).sort(byOrderThenSlug))
       } catch (err) {
         next(err)
       }
@@ -1200,19 +1280,26 @@ function siteContentRoutes(table) {
     replaceAll: async (req, res, next) => {
       if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
       try {
+        const ip = clientIp(req) || null
+        const now = nowIso()
         const batch = db.batch()
         const existing = await coll(table).get()
-        existing.docs.forEach((d) => batch.delete(d.ref))
+        const prevByKey = new Map()
+        for (const d of existing.docs) {
+          const data = d.data()
+          if (data?.id) prevByKey.set(String(data.id), data)
+        }
         let n = 0
-        for (const item of req.body) {
+        const normalized = req.body.map((item) => {
           const id = String(item?.id || '').trim() || `${table.slice(0, 4)}-${Date.now()}-${n}`
           n += 1
-          const data = { ...item, id, order: Number(item?.order) || n }
-          batch.set(coll(table).doc(id), clean({ ...data, updatedAt: nowIso() }))
-        }
+          return { ...item, id, order: Number(item?.order) || n }
+        })
+        const stamped = stampItems(normalized, prevByKey, (it) => String(it.id), ip, now)
+        for (const data of stamped) batch.set(coll(table).doc(data.id), clean(data))
         await batch.commit()
         bustCache()
-        res.json({ ok: true, count: req.body.length })
+        res.json({ ok: true, count: stamped.length })
       } catch (err) {
         next(err)
       }
@@ -1244,7 +1331,7 @@ const SALE_BANNER_DEFAULT = { active: false, image: '', title: '', subtitle: '',
 app.get('/api/sale-banner', readLimiter, cacheGet, async (_req, res, next) => {
   try {
     const snap = await coll('sale_banners').doc('current').get()
-    res.json(snap.exists ? { ...SALE_BANNER_DEFAULT, ...snap.data() } : SALE_BANNER_DEFAULT)
+    res.json(stripAuditIps(snap.exists ? { ...SALE_BANNER_DEFAULT, ...snap.data() } : SALE_BANNER_DEFAULT))
   } catch (err) {
     next(err)
   }
@@ -1252,6 +1339,10 @@ app.get('/api/sale-banner', readLimiter, cacheGet, async (_req, res, next) => {
 app.put('/api/sale-banner', async (req, res, next) => {
   try {
     const b = req.body || {}
+    const ip = clientIp(req) || null
+    const now = nowIso()
+    const prevSnap = await coll('sale_banners').doc('current').get()
+    const prev = prevSnap.exists ? prevSnap.data() : null
     const data = clean({
       active: b.active === true,
       image: String(b.image || '').trim(),
@@ -1263,11 +1354,29 @@ app.put('/api/sale-banner', async (req, res, next) => {
       // frontend (src/lib/saleBannerThemes.js); unknown values fall back
       // to red, the original look.
       theme: ['red', 'blue', 'green', 'dark'].includes(b.theme) ? b.theme : 'red',
-      updatedAt: nowIso(),
     })
-    await coll('sale_banners').doc('current').set(data, { merge: true })
+    // Tracking (same rules as the other collections): creation kept from
+    // the previous doc; edit stamped only when the campaign content
+    // actually changed.
+    let createdAt = null
+    let createdByIp = null
+    let updatedAt = now
+    let updatedByIp = ip
+    if (prev) {
+      createdAt = prev.createdAt || null
+      createdByIp = prev.createdByIp || null
+      if (deepEqual(stripTracking(data), stripTracking(prev))) {
+        updatedAt = prev.updatedAt || now
+        updatedByIp = prev.updatedByIp || null
+      }
+    } else {
+      createdAt = now
+      createdByIp = ip
+    }
+    const stamped = { ...data, createdAt, createdByIp, updatedAt, updatedByIp }
+    await coll('sale_banners').doc('current').set(clean(stamped), { merge: true })
     bustCache()
-    res.json({ ok: true, ...data })
+    res.json({ ok: true, ...stripAuditIps(stamped) })
   } catch (err) {
     next(err)
   }
