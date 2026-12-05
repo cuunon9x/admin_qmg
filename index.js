@@ -10,6 +10,7 @@ import { v2 as cloudinary } from 'cloudinary'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import { sendResendEmail } from './lib/resend.js'
+import { scanBlock, track404, SCAN_404_THRESHOLD, SCAN_404_WINDOW_MS, SCAN_BLOCK_MS } from './lib/scanBlock.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -609,6 +610,14 @@ app.get('/api/health', async (_req, res, next) => {
     next(err)
   }
 })
+
+// ── Chặn IP quét: quá nhiều 404 trong thời gian ngắn → chặn tạm ──
+// (12/2026 — đợt quét dò file nhạy cảm). Đặt sau /api/health để uptime
+// check không bao giờ bị chặn; trước apiLimiter để IP đã chặn không tốn
+// lượt rate limit. track404 đếm mọi 404 — cả route không tồn tại lẫn 404
+// trả từ trong handler.
+app.use(scanBlock)
+app.use(track404)
 
 app.use('/api', apiLimiter)
 app.use('/api', requireAuthForWrites)
@@ -1401,6 +1410,7 @@ initDb()
       console.log(`   API key guard   →  ${ADMIN_API_KEY ? 'enabled' : 'disabled'}`)
       console.log(`   Upload limit    →  ${UPLOAD_RATE_LIMIT_MAX}/${UPLOAD_RATE_LIMIT_WINDOW_MS}ms`)
       console.log(`   API limit       →  ${API_RATE_LIMIT_MAX}/${API_RATE_LIMIT_WINDOW_MS}ms`)
+      console.log(`   Scan block      →  ${SCAN_404_THRESHOLD} 404s/${Math.round(SCAN_404_WINDOW_MS / 1000)}s → ${Math.round(SCAN_BLOCK_MS / 60000)} min block`)
       console.log('   Storage         →  Firestore + Cloudinary\n')
     })
   })
