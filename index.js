@@ -1039,29 +1039,308 @@ function stampItems(items, prevByKey, keyFn, ip, now) {
   })
 }
 
-// GET products (optionally paginated/search by query params)
+// ── Product list query helpers (server-side filtering/pagination, 12/2026)
+// These mirror the frontend filtering semantics in
+// gif_qmg/src/lib/search.js and src/lib/categoryFilters.js EXACTLY, so the
+// paginated API returns the same products the client-side filter would.
+// Keep them in sync with the frontend if either side changes.
+
+// Diacritic-insensitive normalisation (same as frontend normalizeVi).
+function normalizeVi(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+// Cheapest variant price (same as frontend minPriceNum).
+function prodMinPrice(product) {
+  const variants = Array.isArray(product?.variants) ? product.variants : []
+  const nums = variants.map((v) => Number(v?.priceNum) || 0).filter((n) => n > 0)
+  if (nums.length) return Math.min(...nums)
+  return Number(product?.priceNum) || 0
+}
+
+function prodDiscountPercent(priceNum, originalPriceNum) {
+  const sale = Number(priceNum) || 0
+  const orig = Number(originalPriceNum) || 0
+  if (sale <= 0 || orig <= sale) return 0
+  return Math.floor((1 - sale / orig) * 100)
+}
+
+// Same sale resolution as the frontend saleInfo: the cheapest on-sale
+// variant wins, otherwise the product-level sale fields.
+function prodSaleInfo(product) {
+  const variants = Array.isArray(product?.variants) ? product.variants : []
+  const saleVariant = variants
+    .filter((v) => Number(v?.originalPriceNum) > Number(v?.priceNum) && Number(v?.priceNum) > 0)
+    .sort((a, b) => Number(a?.priceNum) - Number(b?.priceNum))[0] || null
+  const priceNum = saleVariant ? Number(saleVariant.priceNum) : prodMinPrice(product)
+  const originalPriceNum = saleVariant
+    ? Number(saleVariant.originalPriceNum)
+    : (Number(product?.originalPriceNum) || 0)
+  return { priceNum, originalPriceNum, discount: prodDiscountPercent(priceNum, originalPriceNum) }
+}
+
+// Capacity (HP) is derived from variant labels like "1HP", "1.5HP" (same
+// regex as the frontend hpOptions/matchesHp).
+const HP_LABEL_RE = /^(\d+(?:\.\d+)?)\s*HP/i
+function prodMatchesHp(product, hpId) {
+  return (product?.variants || []).some((v) => {
+    const m = String(v?.label || '').match(HP_LABEL_RE)
+    return m && String(parseFloat(m[1])) === hpId
+  })
+}
+function prodHpOptions(products) {
+  const map = new Map()
+  for (const p of products || []) {
+    for (const v of p?.variants || []) {
+      const m = String(v?.label || '').match(HP_LABEL_RE)
+      if (!m) continue
+      const num = parseFloat(m[1])
+      const id = String(num)
+      if (!map.has(id)) map.set(id, { id, label: `${id} HP`, num })
+    }
+  }
+  return [...map.values()].sort((a, b) => a.num - b.num)
+}
+
+// Room-area buckets (same boundaries/parsing as the frontend
+// bucketOfArea): free-text roomArea is parsed to a representative number —
+// midpoint of a range, half of a "Dưới X" ceiling, the number itself for a
+// single value — then bucketed.
+const AREA_BUCKETS = [
+  { id: 'under15', label: 'Dưới 15m²' },
+  { id: '15to20', label: '15–20m²' },
+  { id: '20to30', label: '20–30m²' },
+  { id: 'over30', label: 'Trên 30m²' },
+]
+function prodBucketOfArea(raw) {
+  const s = String(raw || '').toLowerCase().replace(/[–—]/g, '-').replace(/m²|m2/g, 'm')
+  const nums = (s.match(/\d+(?:[.,]\d+)?/g) || []).map((n) => parseFloat(n.replace(',', '.')))
+  if (!nums.length) return null
+  let rep
+  if (/dưới|duoi|</.test(s)) rep = nums[0] / 2
+  else if (nums.length >= 2) rep = (nums[0] + nums[1]) / 2
+  else rep = nums[0]
+  if (rep < 15) return 'under15'
+  if (rep <= 20) return '15to20'
+  if (rep <= 30) return '20to30'
+  return 'over30'
+}
+function prodMatchesArea(product, areaId) {
+  return (product?.variants || []).some(
+    (v) => prodBucketOfArea(v?.structuredSpecs?.roomArea) === areaId,
+  )
+}
+function prodAreaOptions(products) {
+  const seen = new Set()
+  for (const p of products || []) {
+    for (const v of p?.variants || []) {
+      const b = prodBucketOfArea(v?.structuredSpecs?.roomArea)
+      if (b) seen.add(b)
+    }
+  }
+  return AREA_BUCKETS.filter((b) => seen.has(b.id)).map((b) => ({ id: b.id, label: b.label }))
+}
+
+// Same Inverter detection as the frontend hasInverter: the name says so.
+function prodHasInverter(product) {
+  return /inverter/i.test(product?.name || '')
+}
+
+function prodBandOf(price) {
+  if (price < 10000000) return 'under10'
+  if (price <= 15000000) return '10to15'
+  return 'over15'
+}
+
+// Search haystack (same as frontend productHaystack): name/slug/badge/
+// subcatLabel/subcat/tags + brand label + parent category label, all
+// diacritic-normalised. Pure-number tokens also match price digits.
+function prodHaystack(product, subBySlug, catBySlug) {
+  const brand = subBySlug.get(product?.category) || null
+  const parent = catBySlug.get(brand?.parentSlug || product?.category) || null
+  return normalizeVi(
+    [
+      product?.name,
+      product?.slug,
+      product?.badge,
+      product?.subcatLabel,
+      product?.subcat,
+      Array.isArray(product?.tags) ? product.tags.join(' ') : product?.tags,
+      brand?.label,
+      parent?.label,
+    ].filter(Boolean).join(' '),
+  )
+}
+function prodPriceDigits(product) {
+  const nums = [Number(product?.priceNum) || 0]
+  ;(Array.isArray(product?.variants) ? product.variants : []).forEach((v) => {
+    nums.push(Number(v?.priceNum) || 0)
+  })
+  return nums.filter((n) => n > 0).map(String).join(' ')
+}
+function prodMatchesQuery(product, subBySlug, catBySlug, q) {
+  const query = normalizeVi(q)
+  if (!query) return true
+  const tokens = query.split(' ').filter(Boolean)
+  const hay = prodHaystack(product, subBySlug, catBySlug)
+  const digits = prodPriceDigits(product)
+  return tokens.every((t) => {
+    if (hay.includes(t)) return true
+    if (/^\d+$/.test(t)) return digits.includes(t)
+    return false
+  })
+}
+
+// "Mới nhất" timestamp (same as frontend tsOf): missing createdAt counts
+// as epoch 0 (oldest), id order breaks ties.
+function prodTsOf(p) {
+  const t = Date.parse(p?.createdAt || '')
+  return Number.isFinite(t) ? t : 0
+}
+
+// Same sort ids as the frontend SORTS (categoryFilters.applySort).
+function prodApplySort(list, sort) {
+  if (sort === 'newest') return [...list].sort((a, b) => prodTsOf(b) - prodTsOf(a) || (Number(b.id) || 0) - (Number(a.id) || 0))
+  if (sort === 'bestseller') return [...list].sort((a, b) => (Number(b.soldCount) || 0) - (Number(a.soldCount) || 0))
+  if (sort === 'priceAsc') return [...list].sort((a, b) => prodMinPrice(a) - prodMinPrice(b))
+  if (sort === 'priceDesc') return [...list].sort((a, b) => prodMinPrice(b) - prodMinPrice(a))
+  if (sort === 'discount') return [...list].sort((a, b) => prodSaleInfo(b).discount - prodSaleInfo(a).discount)
+  return list
+}
+
+// A category param covers a brand slug itself, or — for a parent category
+// slug — all of its child brand slugs.
+function resolveCategorySlugs(category, subcategories) {
+  const subs = subcategories || []
+  if (subs.some((s) => s.slug === category)) return new Set([category])
+  const children = subs.filter((s) => s.parentSlug === category).map((s) => s.slug)
+  if (children.length) return new Set(children)
+  return new Set([category])
+}
+
+// Filter facet options for a listing, computed from the base set (category
+// scope / search matches) before the other filters — same as the frontend,
+// which derives its filter options from the unfiltered category list or
+// search results. priceByHp feeds the AC buying guide's price table.
+function prodFacets(baseList, subBySlug) {
+  const hp = prodHpOptions(baseList)
+  const area = prodAreaOptions(baseList)
+  const hasInverter = baseList.some((p) => prodHasInverter(p))
+  const brandMap = new Map()
+  for (const p of baseList) {
+    const b = subBySlug.get(p?.category)
+    if (b && !brandMap.has(b.slug)) brandMap.set(b.slug, { slug: b.slug, label: b.label || b.slug })
+  }
+  const priceByHp = hp.map((h) => {
+    const prices = baseList
+      .filter((p) => prodMatchesHp(p, h.id))
+      .map((p) => prodMinPrice(p))
+      .filter((n) => n > 0)
+    if (!prices.length) return null
+    return { id: h.id, label: h.label, min: Math.min(...prices), max: Math.max(...prices) }
+  }).filter(Boolean)
+  return { hp, area, hasInverter, brands: [...brandMap.values()], priceByHp }
+}
+
+// Manual price range: only positive integers count (same as the frontend
+// parsePriceParam); anything else is treated as unset.
+function parsePriceParam(v) {
+  if (v == null || !/^\d+$/.test(String(v))) return null
+  const n = Number(v)
+  return n > 0 ? n : null
+}
+
+// GET products (optionally paginated/filtered by query params)
+//
+// No query params → the plain array, exactly as before (the prerender
+// build and CatalogContext rely on this). With page/limit or any filter
+// param → { products, total, page, limit, totalPages, facets } (plus the
+// legacy items/pageSize aliases for the pre-existing paginated shape).
+//
+// Query params (12/2026, server-side listing):
+//   page (default 1), limit (alias pageSize; default 20, cap 100), sort
+//   (featured|newest|bestseller|priceAsc|priceDesc|discount)
+//   category — brand subcategory slug, or a parent category slug (covers
+//   all its brands); brand — extra brand filter (search page), applied
+//   after facets; q — diacritic-insensitive search (frontend
+//   matchProducts semantics); search — legacy simple substring search,
+//   kept for backward compat; hp (e.g. "1", "1.5"), inverter
+//   ("true"/"1"), area (bucket id), band (under10|10to15|over15),
+//   min, max (VND, positive integers).
 app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const snap = await coll('products').get()
     const products = publicDocs(snap.docs.map((d) => d.data())).sort(byIdAsc)
 
-    const page = Number(req.query.page || 1)
-    const pageSize = Number(req.query.pageSize || 20)
-    const search = String(req.query.search || '').trim().toLowerCase()
+    const qRaw = req.query.q !== undefined ? String(req.query.q) : null
+    const searchRaw = req.query.search !== undefined ? String(req.query.search) : null
     const category = String(req.query.category || '').trim()
+    const brand = String(req.query.brand || '').trim()
+    const band = String(req.query.band || '').trim()
+    const hp = String(req.query.hp || '').trim()
+    const inverterRaw = req.query.inverter !== undefined ? String(req.query.inverter) : null
+    const inverter = inverterRaw === 'true' || inverterRaw === '1' || inverterRaw === 'yes'
+    const area = String(req.query.area || '').trim()
+    const min = parsePriceParam(req.query.min)
+    const max = parsePriceParam(req.query.max)
+    const sort = String(req.query.sort || 'featured').trim()
+    const pageRaw = req.query.page !== undefined ? Number(req.query.page) : null
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit)
+      : (req.query.pageSize !== undefined ? Number(req.query.pageSize) : null)
 
     const hasQuery =
-      Number.isFinite(page) && Number.isFinite(pageSize) &&
-      (Boolean(search) || Boolean(category) || req.query.page !== undefined || req.query.pageSize !== undefined)
+      pageRaw !== null || limitRaw !== null ||
+      Boolean(category && category !== 'all') ||
+      Boolean(brand && brand !== 'all') ||
+      Boolean(band && band !== 'all') ||
+      Boolean(hp && hp !== 'all') ||
+      inverter ||
+      Boolean(area && area !== 'all') ||
+      min !== null || max !== null ||
+      (qRaw !== null && qRaw.trim() !== '') ||
+      (searchRaw !== null && searchRaw.trim() !== '') ||
+      (sort !== '' && sort !== 'featured')
 
     if (!hasQuery) return res.json(products)
 
-    let filtered = products
-    if (category && category !== 'all') {
-      filtered = filtered.filter((p) => p?.category === category)
+    // Subcategories (parent-category resolution, search haystack, facets)
+    // and categories (search haystack parent label). Only fetched when a
+    // param needs them, so plain paginated requests stay one collection
+    // read.
+    const needSubs = Boolean(category && category !== 'all') || (qRaw !== null && qRaw.trim() !== '') || Boolean(brand)
+    const needCats = qRaw !== null && qRaw.trim() !== ''
+    let subcategories = []
+    let categories = []
+    if (needSubs) {
+      const subSnap = await coll('subcategories').get()
+      subcategories = publicDocs(subSnap.docs.map((d) => d.data()))
     }
-    if (search) {
-      filtered = filtered.filter((p) => {
+    if (needCats) {
+      const catSnap = await coll('categories').get()
+      categories = publicDocs(catSnap.docs.map((d) => d.data()))
+    }
+    const subBySlug = new Map(subcategories.map((s) => [s.slug, s]))
+    const catBySlug = new Map(categories.map((c) => [c.slug, c]))
+
+    // Base set: category scope + text search. Facets are computed from
+    // this set (same as the frontend, which derives its filter options
+    // from the category list / search matches before the other filters).
+    let base = products
+    if (category && category !== 'all') {
+      const allowed = resolveCategorySlugs(category, subcategories)
+      base = base.filter((p) => allowed.has(p?.category))
+    }
+    if (qRaw !== null && qRaw.trim() !== '') {
+      base = base.filter((p) => prodMatchesQuery(p, subBySlug, catBySlug, qRaw))
+    } else if (searchRaw !== null && searchRaw.trim() !== '') {
+      const search = searchRaw.trim().toLowerCase()
+      base = base.filter((p) => {
         const tags = Array.isArray(p?.tags) ? p.tags.join(' ') : (p?.tags || '')
         const bucket = [
           p?.name,
@@ -1074,21 +1353,63 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
         return bucket.includes(search)
       })
     }
+    const facets = prodFacets(base, subBySlug)
 
-    const safePageSize = Math.min(Math.max(pageSize || 20, 1), 100)
-    const total = filtered.length
-    const totalPages = Math.max(1, Math.ceil(total / safePageSize))
-    const safePage = Math.min(Math.max(page || 1, 1), totalPages)
-    const start = (safePage - 1) * safePageSize
-    const items = filtered.slice(start, start + safePageSize)
+    // Remaining filters, applied after facets (like the frontend).
+    let filtered = base
+    if (brand && brand !== 'all') filtered = filtered.filter((p) => p?.category === brand)
+    if (band && band !== 'all') filtered = filtered.filter((p) => prodBandOf(prodMinPrice(p)) === band)
+    if (hp && hp !== 'all') filtered = filtered.filter((p) => prodMatchesHp(p, hp))
+    if (inverter) filtered = filtered.filter((p) => prodHasInverter(p))
+    if (area && area !== 'all') filtered = filtered.filter((p) => prodMatchesArea(p, area))
+    if (min !== null) filtered = filtered.filter((p) => prodMinPrice(p) >= min)
+    if (max !== null) filtered = filtered.filter((p) => prodMinPrice(p) <= max)
+
+    const sorted = prodApplySort(filtered, sort)
+
+    const safeLimit = Math.min(Math.max(limitRaw || 20, 1), 100)
+    const total = sorted.length
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit))
+    const safePage = Math.min(Math.max(pageRaw || 1, 1), totalPages)
+    const start = (safePage - 1) * safeLimit
+    const items = sorted.slice(start, start + safeLimit)
 
     res.json({
-      items,
+      products: items,
       total,
       page: safePage,
-      pageSize: safePageSize,
+      limit: safeLimit,
       totalPages,
+      facets,
+      // Legacy aliases for the pre-existing paginated shape.
+      items,
+      pageSize: safeLimit,
     })
+  } catch (err) {
+    next(err)
+  }
+})
+
+// GET one product by slug (public, no admin session). Also accepts a
+// numeric id in the same param as a fallback. Used by the product detail
+// page so it can load a single product instead of the whole catalog.
+// Returns the same product shape as an item of GET /api/products;
+// 404 JSON when the product does not exist or is deactivated.
+app.get('/api/products/:slug', readLimiter, cacheGet, async (req, res, next) => {
+  try {
+    const key = String(req.params.slug || '').trim()
+    if (!key) return res.status(404).json({ error: 'Product not found' })
+    let data = null
+    if (/^\d+$/.test(key)) {
+      const byId = await coll('products').doc(key).get()
+      if (byId.exists) data = byId.data()
+    }
+    if (!data) {
+      const snap = await coll('products').where('slug', '==', key).limit(1).get()
+      if (!snap.empty) data = snap.docs[0].data()
+    }
+    if (!data || data.deactivated) return res.status(404).json({ error: 'Product not found' })
+    return res.json(stripAuditIps(data))
   } catch (err) {
     next(err)
   }
