@@ -440,6 +440,10 @@ async function requireAuthForWrites(req, res, next) {
   if (req.method === 'GET') {
     const path = req.originalUrl.split('?')[0]
     if (PUBLIC_GETS.has(path)) return next()
+    // Single-product GET (/api/products/:slug) is public too — same data
+    // as an item of the public list. Single segment only, so deeper
+    // /api/products/... paths stay auth-gated.
+    if (/^\/api\/products\/[^/]+$/.test(path)) return next()
   }
   if (await isValidSession(req)) return next()
   return res.status(401).json({ error: 'Unauthorized' })
