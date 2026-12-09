@@ -89,6 +89,42 @@ const byOrderThenSlug = (a, b) => {
   return String(a?.slug ?? a?.id ?? '').localeCompare(String(b?.slug ?? b?.id ?? ''))
 }
 
+// Product slug auto-generation (12/2026): staff no longer have to type
+// slugs by hand — a mistyped slug (spaces, slashes, uppercase, diacritics)
+// used to be stored verbatim and break the product URL. The admin form
+// auto-fills the slug from the name, and this server-side step is the
+// authority: any slug that is missing or not already in canonical form is
+// (re)generated from the product name, so no invalid slug can ever be
+// stored. A slug that is already canonical is kept exactly as-is — even if
+// it differs from the name-derived slug (staff sometimes shorten or
+// customise it, e.g. '...-new2026', and changing it would break the live
+// URL). Uniqueness is enforced by appending -2, -3, ... .
+// Same rules as the frontend slugify in gif_qmg/src/components/AdminShared.jsx.
+function slugifyProductName(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/đ/g, 'd').replace(/Đ/g, 'd')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+}
+const VALID_PRODUCT_SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/
+function isValidProductSlug(slug) {
+  return VALID_PRODUCT_SLUG_RE.test(String(slug || ''))
+}
+// Claim a slug for one product id, appending -2, -3, ... on collision.
+// `taken` maps slug -> product id.
+function claimProductSlug(base, id, taken) {
+  if (!taken.has(base) || taken.get(base) === id) {
+    taken.set(base, id)
+    return base
+  }
+  let n = 2
+  while (taken.has(`${base}-${n}`) && taken.get(`${base}-${n}`) !== id) n++
+  const final = `${base}-${n}`
+  taken.set(final, id)
+  return final
+}
+
 cloudinary.config({
   cloud_name: CLOUDINARY_CLOUD_NAME,
   api_key: CLOUDINARY_API_KEY,
@@ -1090,9 +1126,14 @@ app.put('/api/products', async (req, res, next) => {
     const batch = db.batch()
     const existing = await coll('products').get()
     const prevById = new Map()
+    const slugToId = new Map()
     for (const d of existing.docs) {
       const data = d.data()
-      if (data && Number(data.id)) prevById.set(Number(data.id), data)
+      if (data && Number(data.id)) {
+        prevById.set(Number(data.id), data)
+        const s = String(data?.slug || '').trim()
+        if (s) slugToId.set(s, Number(data.id))
+      }
     }
     let nextId = 1
     const normalized = req.body.map((item) => {
@@ -1100,6 +1141,34 @@ app.put('/api/products', async (req, res, next) => {
       nextId = Math.max(nextId, productId + 1)
       return { ...item, id: productId }
     })
+    // Auto-generate/normalize product slugs (see slugifyProductName).
+    // Free the old slugs of every product in this payload first, so a
+    // slug a product is moving away from can be reused in the same save.
+    // Then claim valid slugs first (ascending id) so they always win over
+    // generated ones; then (re)generate slugs for the rest from the name.
+    // Deterministic across saves; no live URL changes for products whose
+    // slug is already canonical.
+    const byIdAsc = [...normalized].sort((a, b) => (Number(a?.id) || 0) - (Number(b?.id) || 0))
+    for (const product of byIdAsc) {
+      const pid = Number(product.id)
+      const prev = prevById.get(pid)
+      const prevSlug = String(prev?.slug || '').trim()
+      if (prevSlug && slugToId.get(prevSlug) === pid) slugToId.delete(prevSlug)
+    }
+    for (const product of byIdAsc) {
+      const pid = Number(product.id)
+      const raw = String(product?.slug || '').trim()
+      if (!isValidProductSlug(raw)) continue
+      product.slug = claimProductSlug(raw, pid, slugToId)
+    }
+    for (const product of byIdAsc) {
+      const pid = Number(product.id)
+      const raw = String(product?.slug || '').trim()
+      if (isValidProductSlug(raw)) continue
+      let base = slugifyProductName(product?.name)
+      if (!base) base = `san-pham-${pid}`
+      product.slug = claimProductSlug(base, pid, slugToId)
+    }
     const stamped = stampItems(normalized, prevById, (p) => Number(p.id) || null, ip, now)
     for (const productData of stamped) {
       batch.set(coll('products').doc(String(productData.id)), clean(productData))
