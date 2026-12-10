@@ -444,6 +444,9 @@ async function requireAuthForWrites(req, res, next) {
     // as an item of the public list. Single segment only, so deeper
     // /api/products/... paths stay auth-gated.
     if (/^\/api\/products\/[^/]+$/.test(path)) return next()
+    // Single-subcategory GET (/api/subcategories/:key, int id or slug)
+    // is public too — same data as an item of the public list.
+    if (/^\/api\/subcategories\/[^/]+$/.test(path)) return next()
   }
   if (await isValidSession(req)) return next()
   return res.status(401).json({ error: 'Unauthorized' })
@@ -1165,8 +1168,8 @@ function prodBandOf(price) {
 // Search haystack (same as frontend productHaystack): name/slug/badge/
 // subcatLabel/subcat/tags + brand label + parent category label, all
 // diacritic-normalised. Pure-number tokens also match price digits.
-function prodHaystack(product, subBySlug, catBySlug) {
-  const brand = subBySlug.get(product?.category) || null
+function prodHaystack(product, subByKey, catBySlug) {
+  const brand = subByKey.get(product?.category) || null
   const parent = catBySlug.get(brand?.parentSlug || product?.category) || null
   return normalizeVi(
     [
@@ -1188,11 +1191,11 @@ function prodPriceDigits(product) {
   })
   return nums.filter((n) => n > 0).map(String).join(' ')
 }
-function prodMatchesQuery(product, subBySlug, catBySlug, q) {
+function prodMatchesQuery(product, subByKey, catBySlug, q) {
   const query = normalizeVi(q)
   if (!query) return true
   const tokens = query.split(' ').filter(Boolean)
-  const hay = prodHaystack(product, subBySlug, catBySlug)
+  const hay = prodHaystack(product, subByKey, catBySlug)
   const digits = prodPriceDigits(product)
   return tokens.every((t) => {
     if (hay.includes(t)) return true
@@ -1218,28 +1221,136 @@ function prodApplySort(list, sort) {
   return list
 }
 
-// A category param covers a brand slug itself, or — for a parent category
-// slug — all of its child brand slugs.
-function resolveCategorySlugs(category, subcategories) {
+// ── Subcategory int-id resolution (12/2026 migration) ──
+// Subcategory document IDs are now integers (stored as string doc IDs,
+// exactly like product ids: doc "2" holds { id: 2, slug:
+// 'mitsubishi-electric', ... }). The slug is only the URL key. A
+// product's `category` is the subcategory int id (number). During the
+// transition a product's `category` may still be the old slug string,
+// and a subcategory may not have an `id` field yet — so every lookup
+// below accepts BOTH forms. Subcategory slugs are never purely numeric,
+// so a purely numeric value is unambiguously an id and any other string
+// is a slug; canonical comparison uses String(value).
+
+// Int id of a subcategory (number), or null when it has none yet
+// (pre-migration doc whose doc ID is the slug).
+function subIntId(sub) {
+  const n = Number(sub?.id)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+// Build a lookup map for subcategories, keyed by every form a category
+// value can take: the slug string, the int id as a number, and the int
+// id as a string. So map.get(product.category) resolves a product
+// whether its category is the old slug or the new int id.
+function buildSubKeyMap(subcategories) {
+  const map = new Map()
+  for (const s of subcategories || []) {
+    if (!s) continue
+    if (s.slug) map.set(String(s.slug), s)
+    const id = subIntId(s)
+    if (id != null) {
+      map.set(id, s)
+      map.set(String(id), s)
+    }
+  }
+  return map
+}
+
+// Resolve a category param (brand slug, int id as string/number, or a
+// parent category slug) to the set of product.category values that match
+// it, as canonical strings. A brand resolves to both its int id and its
+// slug (so products stored either way match); a parent resolves to the
+// union of its children's values; an unknown value resolves to itself
+// (so an orphan product category still filters by its literal value,
+// preserving current behaviour).
+function resolveCategoryValues(category, subcategories) {
   const subs = subcategories || []
-  if (subs.some((s) => s.slug === category)) return new Set([category])
-  const children = subs.filter((s) => s.parentSlug === category).map((s) => s.slug)
-  if (children.length) return new Set(children)
-  return new Set([category])
+  const key = String(category ?? '').trim()
+  if (!key) return new Set()
+  const out = new Set()
+  const addSub = (s) => {
+    const id = subIntId(s)
+    if (id != null) out.add(String(id))
+    if (s.slug) out.add(String(s.slug))
+  }
+  // Direct brand match (by slug or by int id).
+  const direct = subs.find(
+    (s) => String(s?.slug) === key || (subIntId(s) != null && String(subIntId(s)) === key),
+  )
+  if (direct) {
+    addSub(direct)
+    return out
+  }
+  // Parent category: all child brands.
+  const children = subs.filter((s) => s.parentSlug === key)
+  if (children.length) {
+    for (const s of children) addSub(s)
+    return out
+  }
+  // Unknown value (e.g. an orphan product category): match literally.
+  out.add(key)
+  return out
+}
+
+// Canonical int id for a product's category value, or null when it does
+// not resolve to a subcategory with an int id. Used on save to normalise
+// a slug category to its int id; unresolvable values are left unchanged
+// by the caller (never guessed).
+function categoryIdOf(value, subcategories) {
+  const key = String(value ?? '').trim()
+  if (!key) return null
+  const subs = subcategories || []
+  const found = subs.find(
+    (s) => String(s?.slug) === key || (subIntId(s) != null && String(subIntId(s)) === key),
+  )
+  if (!found) return null
+  return subIntId(found)
+}
+
+// Find a subcategory document by int id (number/string), by slug, or by
+// Firestore doc ID. Returns { ref, data, docId } or null. Used by the
+// single-subcategory endpoints so they accept both the new int id and
+// the old slug during/after the migration.
+async function findSubDoc(key) {
+  const k = String(key ?? '').trim()
+  if (!k) return null
+  const snap = await coll('subcategories').get()
+  for (const d of snap.docs) {
+    const data = d.data()
+    if (
+      String(d.id) === k ||
+      String(data?.slug) === k ||
+      (subIntId(data) != null && String(subIntId(data)) === k)
+    ) {
+      return { ref: d.ref, data, docId: d.id }
+    }
+  }
+  return null
 }
 
 // Filter facet options for a listing, computed from the base set (category
 // scope / search matches) before the other filters — same as the frontend,
 // which derives its filter options from the unfiltered category list or
 // search results. priceByHp feeds the AC buying guide's price table.
-function prodFacets(baseList, subBySlug) {
+function prodFacets(baseList, subByKey) {
   const hp = prodHpOptions(baseList)
   const area = prodAreaOptions(baseList)
   const hasInverter = baseList.some((p) => prodHasInverter(p))
   const brandMap = new Map()
   for (const p of baseList) {
-    const b = subBySlug.get(p?.category)
-    if (b && !brandMap.has(b.slug)) brandMap.set(b.slug, { slug: b.slug, label: b.label || b.slug })
+    const b = subByKey.get(p?.category)
+    if (!b) continue
+    // Key by the int id when present, else by slug — so the same brand
+    // is never listed twice (old slug category + new int category).
+    const key = subIntId(b) != null ? String(subIntId(b)) : String(b.slug)
+    if (!brandMap.has(key)) {
+      brandMap.set(key, {
+        id: subIntId(b),
+        slug: b.slug,
+        label: b.label || b.slug,
+      })
+    }
   }
   const priceByHp = hp.map((h) => {
     const prices = baseList
@@ -1270,10 +1381,10 @@ function parsePriceParam(v) {
 // Query params (12/2026, server-side listing):
 //   page (default 1), limit (alias pageSize; default 20, cap 100), sort
 //   (featured|newest|bestseller|priceAsc|priceDesc|discount)
-//   category — brand subcategory slug, or a parent category slug (covers
-//   all its brands); brand — extra brand filter (search page), applied
-//   after facets; q — diacritic-insensitive search (frontend
-//   matchProducts semantics); search — legacy simple substring search,
+//   category — brand subcategory int id (e.g. "2") or slug, or a parent
+//   category slug (covers all its brands); brand — extra brand filter
+//   (search page), int id or slug, applied after facets; q —
+//   diacritic-insensitive search (frontend matchProducts semantics); search — legacy simple substring search,
 //   kept for backward compat; hp (e.g. "1", "1.5"), inverter
 //   ("true"/"1"), area (bucket id), band (under10|10to15|over15),
 //   min, max (VND, positive integers), featured ("true"/"1" — only
@@ -1333,7 +1444,7 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
       const catSnap = await coll('categories').get()
       categories = publicDocs(catSnap.docs.map((d) => d.data()))
     }
-    const subBySlug = new Map(subcategories.map((s) => [s.slug, s]))
+    const subByKey = buildSubKeyMap(subcategories)
     const catBySlug = new Map(categories.map((c) => [c.slug, c]))
 
     // Base set: category scope + text search. Facets are computed from
@@ -1341,11 +1452,11 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
     // from the category list / search matches before the other filters).
     let base = products
     if (category && category !== 'all') {
-      const allowed = resolveCategorySlugs(category, subcategories)
-      base = base.filter((p) => allowed.has(p?.category))
+      const allowed = resolveCategoryValues(category, subcategories)
+      base = base.filter((p) => allowed.has(String(p?.category)))
     }
     if (qRaw !== null && qRaw.trim() !== '') {
-      base = base.filter((p) => prodMatchesQuery(p, subBySlug, catBySlug, qRaw))
+      base = base.filter((p) => prodMatchesQuery(p, subByKey, catBySlug, qRaw))
     } else if (searchRaw !== null && searchRaw.trim() !== '') {
       const search = searchRaw.trim().toLowerCase()
       base = base.filter((p) => {
@@ -1361,11 +1472,15 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
         return bucket.includes(search)
       })
     }
-    const facets = prodFacets(base, subBySlug)
+    const facets = prodFacets(base, subByKey)
 
     // Remaining filters, applied after facets (like the frontend).
     let filtered = base
-    if (brand && brand !== 'all') filtered = filtered.filter((p) => p?.category === brand)
+    if (brand && brand !== 'all') {
+      // Brand may be an int id or a slug (same resolution as category).
+      const brandValues = resolveCategoryValues(brand, subcategories)
+      filtered = filtered.filter((p) => brandValues.has(String(p?.category)))
+    }
     if (band && band !== 'all') filtered = filtered.filter((p) => prodBandOf(prodMinPrice(p)) === band)
     if (hp && hp !== 'all') filtered = filtered.filter((p) => prodMatchesHp(p, hp))
     if (inverter) filtered = filtered.filter((p) => prodHasInverter(p))
@@ -1499,6 +1614,19 @@ app.put('/api/products', async (req, res, next) => {
       if (!base) base = `san-pham-${pid}`
       product.slug = claimProductSlug(base, pid, slugToId)
     }
+    // Normalise the brand reference (12/2026 subcategory int-id
+    // migration): a product's `category` is the subcategory int id
+    // (number). If the payload still carries the old slug (e.g. a stale
+    // admin session), resolve it to the int id. Unresolvable values are
+    // left exactly as sent — never guessed.
+    const subSnapForProducts = await coll('subcategories').get()
+    const subListForProducts = subSnapForProducts.docs.map((d) => d.data())
+    for (const product of normalized) {
+      const cat = product?.category
+      if (cat == null || cat === '') continue
+      const id = categoryIdOf(cat, subListForProducts)
+      if (id != null) product.category = id
+    }
     const stamped = stampItems(normalized, prevById, (p) => Number(p.id) || null, ip, now)
     for (const productData of stamped) {
       batch.set(coll('products').doc(String(productData.id)), clean(productData))
@@ -1583,8 +1711,31 @@ app.get('/api/subcategories', readLimiter, cacheGet, async (req, res, next) => {
   }
 })
 
+// GET one subcategory by int id or slug (public). Accepts both forms
+// so old links keep working during/after the int-id migration.
+app.get('/api/subcategories/:key', readLimiter, cacheGet, async (req, res, next) => {
+  try {
+    const key = String(req.params.key || '').trim()
+    if (!key) return res.status(404).json({ error: 'Not found' })
+    const snap = await coll('subcategories').get()
+    const items = publicDocs(snap.docs.map((d) => d.data()))
+    const found = items.find(
+      (s) => String(s?.slug) === key || (subIntId(s) != null && String(subIntId(s)) === key),
+    )
+    if (!found) return res.status(404).json({ error: 'Not found' })
+    return res.json(found)
+  } catch (err) {
+    next(err)
+  }
+})
+
 // PUT overwrite all subcategories — UPSERT (see products PUT: soft delete,
 // items missing from the payload are kept, audit fields stamped server-side).
+// Keyed by int id (12/2026 migration): each item is stored under
+// doc(String(id)) with an `id` field. Items without an id are matched to
+// an existing doc by slug when possible, otherwise assigned a fresh id
+// (max existing + 1, never reused). A slug change is just a field update
+// — the doc never moves.
 app.put('/api/subcategories', async (req, res, next) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Expected array' })
   try {
@@ -1592,16 +1743,36 @@ app.put('/api/subcategories', async (req, res, next) => {
     const now = nowIso()
     const batch = db.batch()
     const existing = await coll('subcategories').get()
-    const prevByKey = new Map()
+    const prevById = new Map()
+    const bySlug = new Map()
+    let maxId = 0
     for (const d of existing.docs) {
       const data = d.data()
-      if (data?.slug) prevByKey.set(String(data.slug), data)
+      const id = subIntId(data)
+      if (id != null) {
+        prevById.set(id, data)
+        maxId = Math.max(maxId, id)
+      }
+      if (data?.slug) bySlug.set(String(data.slug), data)
     }
+    let nextId = maxId + 1
     const normalized = req.body
       .filter((item) => String(item?.slug || '').trim())
-      .map((item) => ({ ...item, slug: String(item.slug).trim() }))
-    const stamped = stampItems(normalized, prevByKey, (s) => String(s.slug), ip, now)
-    for (const data of stamped) batch.set(coll('subcategories').doc(data.slug), clean(data))
+      .map((item) => {
+        const slug = String(item.slug).trim()
+        let id = Number(item?.id)
+        if (!Number.isFinite(id) || id <= 0) {
+          // No id yet: reuse the id of the existing doc with this slug
+          // (a pre-migration item), else assign a fresh one.
+          const prev = bySlug.get(slug)
+          const prevId = prev ? subIntId(prev) : null
+          if (prevId != null) id = prevId
+          else id = nextId++
+        }
+        return { ...item, id, slug }
+      })
+    const stamped = stampItems(normalized, prevById, (s) => Number(s.id), ip, now)
+    for (const data of stamped) batch.set(coll('subcategories').doc(String(data.id)), clean(data))
     await batch.commit()
     bustCache()
     res.json({ ok: true, count: stamped.length })
@@ -1610,8 +1781,11 @@ app.put('/api/subcategories', async (req, res, next) => {
   }
 })
 
-// POST single subcategory upsert — returns the stamped doc (the admin form
-// appends the response to its list, so it must be the full item).
+// POST single subcategory — creates it under a fresh int id and returns
+// the stamped doc (the admin form appends the response to its list, so
+// it must be the full item). The slug is the URL key and must be unique;
+// the id is always auto-assigned (never reused, never taken from the
+// request body) so two subcategories can never share an id.
 app.post('/api/subcategories', async (req, res, next) => {
   const slug = String(req.body?.slug || '').trim()
   if (!slug) return res.status(400).json({ error: 'slug required' })
@@ -1619,10 +1793,19 @@ app.post('/api/subcategories', async (req, res, next) => {
   try {
     const ip = clientIp(req) || null
     const now = nowIso()
-    const prevSnap = await coll('subcategories').doc(slug).get()
-    const prevByKey = new Map(prevSnap.exists ? [[slug, prevSnap.data()]] : [])
-    const [stamped] = stampItems([{ ...req.body, slug }], prevByKey, (s) => String(s.slug), ip, now)
-    await coll('subcategories').doc(slug).set(clean(stamped))
+    const existing = await coll('subcategories').get()
+    const docs = existing.docs.map((d) => d.data())
+    if (docs.some((d) => String(d?.slug) === slug)) {
+      return res.status(400).json({ error: 'slug already exists' })
+    }
+    let maxId = 0
+    for (const d of docs) {
+      const n = subIntId(d)
+      if (n != null) maxId = Math.max(maxId, n)
+    }
+    const id = maxId + 1
+    const [stamped] = stampItems([{ ...req.body, id, slug }], new Map(), (s) => Number(s.id), ip, now)
+    await coll('subcategories').doc(String(id)).set(clean(stamped))
     bustCache()
     res.json(clean(stamped))
   } catch (err) {
@@ -1631,25 +1814,62 @@ app.post('/api/subcategories', async (req, res, next) => {
 })
 
 // PUT single subcategory upsert (used by admin edit form) — returns the
-// stamped doc. A rename moves the item: the new doc inherits the old doc's
-// creation record (the old doc is deleted only in this rename case — the
-// item itself survives under the new slug).
-app.put('/api/subcategories/:slug', async (req, res, next) => {
-  const slug = String(req.params.slug || '').trim()
+// stamped doc. The key may be the int id or the slug (both accepted).
+// Changing the slug is now just a field update: the doc ID is the stable
+// int id, so the item never moves and no product reference breaks. (For
+// a pre-migration doc whose doc ID is still the old slug, a slug change
+// still does the old move — delete + create under the new slug — because
+// that doc has no int id to stay under. After the migration runs there
+// are no such docs left.)
+app.put('/api/subcategories/:key', async (req, res, next) => {
+  const key = String(req.params.key || '').trim()
   const newSlug = String(req.body?.slug || '').trim()
-  if (!slug || !newSlug) return res.status(400).json({ error: 'slug required' })
+  if (!key || !newSlug) return res.status(400).json({ error: 'slug required' })
   try {
     const ip = clientIp(req) || null
     const now = nowIso()
-    const prevSnap = await coll('subcategories').doc(slug).get()
-    const prevByKey = new Map(prevSnap.exists ? [[newSlug, prevSnap.data()]] : [])
-    const [stamped] = stampItems([{ ...req.body, slug: newSlug }], prevByKey, (s) => String(s.slug), ip, now)
-    const batch = db.batch()
-    if (newSlug !== slug) batch.delete(coll('subcategories').doc(slug))
-    batch.set(coll('subcategories').doc(newSlug), clean(stamped))
-    await batch.commit()
+    const target = await findSubDoc(key)
+    const allSnap = await coll('subcategories').get()
+    const allDocs = allSnap.docs.map((d) => ({ docId: d.id, data: d.data() }))
+    // The new slug must be unique — unless it is the target's own slug.
+    const clash = allDocs.find(
+      (d) => String(d.data?.slug) === newSlug && d.docId !== target?.docId,
+    )
+    if (clash) return res.status(400).json({ error: 'slug already exists' })
+    const prevByKey = new Map()
+    if (target) prevByKey.set(subIntId(target.data) != null ? subIntId(target.data) : newSlug, target.data)
+    const bodyId = Number(req.body?.id)
+    const id = target && subIntId(target.data) != null
+      ? subIntId(target.data)
+      : (Number.isFinite(bodyId) && bodyId > 0 ? bodyId : null)
+    if (target && id != null) {
+      // Int-id doc: update in place (slug change is a field update).
+      const [stamped] = stampItems([{ ...req.body, id, slug: newSlug }], prevByKey, (s) => Number(s.id), ip, now)
+      await coll('subcategories').doc(String(id)).set(clean(stamped))
+      bustCache()
+      return res.json(clean(stamped))
+    }
+    if (target) {
+      // Pre-migration slug-id doc: keep the old move behaviour.
+      const [stamped] = stampItems([{ ...req.body, slug: newSlug }], prevByKey, (s) => String(s.slug), ip, now)
+      const batch = db.batch()
+      if (newSlug !== String(target.data?.slug)) batch.delete(coll('subcategories').doc(target.docId))
+      batch.set(coll('subcategories').doc(newSlug), clean(stamped))
+      await batch.commit()
+      bustCache()
+      return res.json(clean(stamped))
+    }
+    // No existing doc: create under a fresh int id.
+    let maxId = 0
+    for (const d of allDocs) {
+      const n = subIntId(d.data)
+      if (n != null) maxId = Math.max(maxId, n)
+    }
+    const newId = maxId + 1
+    const [stamped] = stampItems([{ ...req.body, id: newId, slug: newSlug }], new Map(), (s) => Number(s.id), ip, now)
+    await coll('subcategories').doc(String(newId)).set(clean(stamped))
     bustCache()
-    res.json(clean(stamped))
+    return res.json(clean(stamped))
   } catch (err) {
     next(err)
   }
@@ -1658,17 +1878,17 @@ app.put('/api/subcategories/:slug', async (req, res, next) => {
 // DELETE single subcategory — SOFT delete (12/2026): never hard-deletes.
 // Sets deactivated=true (restorable via PUT with deactivated:false); the
 // item stays in Firestore and in the admin list, hidden from the shop.
-app.delete('/api/subcategories/:slug', async (req, res, next) => {
-  const slug = String(req.params.slug || '').trim()
-  if (!slug) return res.status(400).json({ error: 'slug required' })
+// The key may be the int id or the slug.
+app.delete('/api/subcategories/:key', async (req, res, next) => {
+  const key = String(req.params.key || '').trim()
+  if (!key) return res.status(400).json({ error: 'slug required' })
   try {
     const ip = clientIp(req) || null
-    const ref = coll('subcategories').doc(slug)
-    const snap = await ref.get()
-    if (!snap.exists) return res.status(404).json({ error: 'Not found' })
-    await ref.set(clean({ ...snap.data(), deactivated: true, updatedAt: nowIso(), updatedByIp: ip }))
+    const target = await findSubDoc(key)
+    if (!target) return res.status(404).json({ error: 'Not found' })
+    await target.ref.set(clean({ ...target.data, deactivated: true, updatedAt: nowIso(), updatedByIp: ip }))
     bustCache()
-    res.json({ ok: true, slug, deactivated: true })
+    res.json({ ok: true, id: subIntId(target.data), slug: target.data?.slug, deactivated: true })
   } catch (err) {
     next(err)
   }
