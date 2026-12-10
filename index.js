@@ -1276,7 +1276,8 @@ function parsePriceParam(v) {
 //   matchProducts semantics); search — legacy simple substring search,
 //   kept for backward compat; hp (e.g. "1", "1.5"), inverter
 //   ("true"/"1"), area (bucket id), band (under10|10to15|over15),
-//   min, max (VND, positive integers).
+//   min, max (VND, positive integers), featured ("true"/"1" — only
+//   products flagged featured, for the homepage featured sections).
 app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
   try {
     const snap = await coll('products').get()
@@ -1290,6 +1291,8 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
     const hp = String(req.query.hp || '').trim()
     const inverterRaw = req.query.inverter !== undefined ? String(req.query.inverter) : null
     const inverter = inverterRaw === 'true' || inverterRaw === '1' || inverterRaw === 'yes'
+    const featuredRaw = req.query.featured !== undefined ? String(req.query.featured) : null
+    const featured = featuredRaw === 'true' || featuredRaw === '1' || featuredRaw === 'yes'
     const area = String(req.query.area || '').trim()
     const min = parsePriceParam(req.query.min)
     const max = parsePriceParam(req.query.max)
@@ -1305,6 +1308,7 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
       Boolean(band && band !== 'all') ||
       Boolean(hp && hp !== 'all') ||
       inverter ||
+      featured ||
       Boolean(area && area !== 'all') ||
       min !== null || max !== null ||
       (qRaw !== null && qRaw.trim() !== '') ||
@@ -1365,6 +1369,7 @@ app.get('/api/products', readLimiter, cacheGet, async (req, res, next) => {
     if (band && band !== 'all') filtered = filtered.filter((p) => prodBandOf(prodMinPrice(p)) === band)
     if (hp && hp !== 'all') filtered = filtered.filter((p) => prodMatchesHp(p, hp))
     if (inverter) filtered = filtered.filter((p) => prodHasInverter(p))
+    if (featured) filtered = filtered.filter((p) => p?.featured === true || p?.featured === 1 || p?.featured === 'true')
     if (area && area !== 'all') filtered = filtered.filter((p) => prodMatchesArea(p, area))
     if (min !== null) filtered = filtered.filter((p) => prodMinPrice(p) >= min)
     if (max !== null) filtered = filtered.filter((p) => prodMinPrice(p) <= max)
